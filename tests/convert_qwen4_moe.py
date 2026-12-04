@@ -116,8 +116,12 @@ Trunk tensors {resident_gb:.1f} GB{tier_note}.
 SHARD_BYTES = 2 * 1024 ** 3
 VISION_FILE = "model-vision.safetensors"
 VISION_PREFIX = "model.visual."
+# The processor configs carry the image-area bounds (shortest/longest_edge). Without them the
+# server falls back to ~1 Mpx per image: a 1920x1080 terminal shot then misread 0 as 8 in 2 of 4
+# job IDs; with them (65536 px .. engine cap 2.36 Mpx) 8/8, at ~2.4x the image tokens.
 COPY_FILES = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
-              "generation_config.json", "vocab.json", "merges.txt", "LICENSE")
+              "generation_config.json", "vocab.json", "merges.txt", "LICENSE",
+              "preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json")
 NORM_FOLD_SUFFIXES = (
     "hc_norm.weight", "q_norm.weight", "k_norm.weight",
     "q_layernorm.weight", "k_layernorm.weight",
