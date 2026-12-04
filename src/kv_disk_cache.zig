@@ -202,7 +202,17 @@ pub const IndexEntry = struct {
     /// v4: spec-snapshot sidecar (`spec.safetensors`) byte size; 0 = none.
     /// The same kill -9 salvage as chunks — a size mismatch at scan drops the
     /// SPEC only (a restore then starts blind), never the entry.
+    /// v9 chunked layout: the bytes this entry OWNS (its non-inherited chunks + the tail).
     spec_bytes: u64 = 0,
+    /// v9: the MTP spec as position chunks `p<c:06>.safetensors` (rows [c*chunk_tokens, ...)),
+    /// with `spec.safetensors` holding only the small tail (the head's raw leftovers). The
+    /// single sidecar was rewritten WHOLE on every commit: ~2.1 MB per 1k tokens of context,
+    /// ~60% of the tier's SSD writes (2026-11-08 / 2026-12-04). Per-chunk sizes; empty = the
+    /// v4..v8 single file. The first `spec_inherited` are hard links into a donor's. Owned.
+    spec_chunk_bytes: []u64 = &.{},
+    spec_inherited: u32 = 0,
+    /// v9 tail file size; 0 = no tail file.
+    spec_tail_bytes: u64 = 0,
     /// v4: dflash assistant context / MTP committed history persisted in the
     /// spec sidecar. DRAFT-side state — a missing or dropped snap costs
     /// acceptance on the first reused turn, never a token.
@@ -211,9 +221,19 @@ pub const IndexEntry = struct {
     /// A background write for this entry failed: never matched, never a donor, never reported
     /// complete; the next commit reclaims its directory. Not persisted (`scan` re-validates).
     poisoned: bool = false,
+    /// The indexer history's size on disk: `qsa.safetensors`, or (v9) the tail plus every chunk.
     qsa_history_bytes: u64 = 0,
     qsa_history_rows: u32 = 0,
+    /// The whole history is a donor's (hard links); this entry bills none of it.
     inherited_qsa: bool = false,
+    /// v9: the pooled banks as position chunks `q<c:06>.safetensors` (256 pooled rows = 1024
+    /// positions at ratio 4), `qsa.safetensors` holding the raw leftovers + rows/ratio. The
+    /// single file was rewritten WHOLE whenever the history grew: ~0.65 MB per 1k tokens, ~18%
+    /// of the tier's SSD writes. Per-chunk sizes; empty = the single file. The first
+    /// `qsa_chunk_inherited` are hard links into a donor's. Owned.
+    qsa_chunk_bytes: []u64 = &.{},
+    qsa_chunk_inherited: u32 = 0,
+    qsa_tail_bytes: u64 = 0,
     /// In-process LRU stamp; seeded from meta.json mtime order at scan.
     last_used: u64,
 };
@@ -613,6 +633,10 @@ pub const DiskTier = struct {
         self.allocator.free(e.chunk_bytes);
         self.allocator.free(e.ssm_positions);
         self.allocator.free(e.ssm_bytes);
+        self.allocator.free(e.spec_chunk_bytes);
+        e.spec_chunk_bytes = &.{};
+        self.allocator.free(e.qsa_chunk_bytes);
+        e.qsa_chunk_bytes = &.{};
     }
 
     /// Re-derive `max_bytes` from the volume. A failed probe keeps the operator cap; a budget
@@ -776,7 +800,7 @@ pub const DiskTier = struct {
         var qsa_overlay: ?transformer_mod.SSMCheckpoint = null;
         defer if (qsa_overlay) |*q| q.deinit(self.allocator);
         if ((want_rows > 0 or e.qsa_history_rows > 0) and !snap_has_pooled) {
-            var hist = self.loadQsaHistoryFile(e.id, ssm_entries.len) catch return error.DiskCacheQsaHistoryGap;
+            var hist = self.loadQsaHistory(e, ssm_entries.len) catch return error.DiskCacheQsaHistoryGap;
             if (!transformer_mod.checkpointQsaCoversPos(&cp, &hist, cp_pos)) {
                 hist.deinit(self.allocator);
                 return error.DiskCacheQsaHistoryGap;
@@ -1331,11 +1355,18 @@ pub const DiskTier = struct {
             inherited = keep;
             if (chunk_sizes.items.len > keep) chunk_sizes.shrinkRetainingCapacity(keep);
         }
+        // The indexer-history files this directory holds now (v9 chunks or the single file).
+        var qsa_layout: QsaLayout = if (extend_idx) |i| try QsaLayout.of(self.allocator, &self.entries.items[i]) else .{};
+        errdefer qsa_layout.deinit(self.allocator);
         if (donor) |d| {
-            if (inherited > 0 and self.linkInheritedQsa(d, id)) {
-                inherited_qsa = true;
-                inherited_qsa_rows = self.entries.items[d.idx].qsa_history_rows;
-                inherited_qsa_bytes = self.entries.items[d.idx].qsa_history_bytes;
+            if (inherited > 0) {
+                if (self.linkInheritedQsa(d, id)) |linked_layout| {
+                    qsa_layout.deinit(self.allocator);
+                    qsa_layout = linked_layout;
+                    inherited_qsa = true;
+                    inherited_qsa_rows = self.entries.items[d.idx].qsa_history_rows;
+                    inherited_qsa_bytes = self.entries.items[d.idx].qsa_history_bytes;
+                }
             }
         }
 
@@ -1401,17 +1432,31 @@ pub const DiskTier = struct {
         else
             kv_len;
         if (inherited_qsa) inherited_qsa_rows = @min(inherited_qsa_rows, prefix_rows);
-        const qsa_res = try self.persistQsaHistory(dir_rel, planQsaHistory(ssm_checkpoints, inherited_qsa, inherited_qsa_rows, prefix_rows, own_qsa), inherited_qsa, s);
+        // The rows of the directory's current history that are this entry's: an inherited one up
+        // to the shared prefix (clamped above), the entry's own in full.
+        const qsa_safe: u32 = if (inherited_qsa) inherited_qsa_rows else own_qsa.rows;
+        const qsa_res = try self.persistQsaHistory(dir_rel, planQsaHistory(ssm_checkpoints, inherited_qsa, inherited_qsa_rows, prefix_rows, own_qsa), inherited_qsa, qsa_safe, &qsa_layout, s);
         const complete = chunk_complete and ssm_res.complete;
 
         // v4 spec snapshots — one sidecar file, REPLACED wholesale by every
         // commit (a commit with no payload deletes a stale one, the RAM
         // tier's supersede rule). Best-effort DRAFT-side state: a failed
         // write costs the entry its spec, never the entry.
-        const spec_res: SpecSidecarResult = self.writeSpecSidecar(dir_rel, dflash_snap, mtp_snap, s) catch |err| blk: {
+        const spec_res: SpecSidecarResult = self.persistSpec(
+            dir_rel,
+            id,
+            dflash_snap,
+            mtp_snap,
+            if (extend_idx) |i| &self.entries.items[i] else null,
+            if (donor) |d| &self.entries.items[d.idx] else null,
+            tokens,
+            kv_len,
+            s,
+        ) catch |err| blk: {
             log.warn("  [disk-cache] spec persist failed: {s} — entry keeps no spec\n", .{@errorName(err)});
             break :blk .{};
         };
+        errdefer self.allocator.free(spec_res.chunk_bytes);
 
         // Token record — the LONGER of the existing record and this commit's
         // tokens (a resumed incremental flush must not shrink the record its
@@ -1435,7 +1480,7 @@ pub const DiskTier = struct {
         // `bytes` is what this entry created on disk: inherited (linked) chunks bill 0.
         var non_chunk: u64 = @as(u64, record.len) * 4 + spec_res.bytes;
         for (ssm_res.bytes) |b| non_chunk += b;
-        if (!qsa_res.inherited) non_chunk += qsa_res.bytes;
+        non_chunk += qsaOwnedBytes(qsa_res.inherited, qsa_res.bytes, qsa_layout.chunk_bytes, qsa_layout.inherited);
         var bytes: u64 = non_chunk;
         for (chunk_sizes.items[@min(inherited, chunk_sizes.items.len)..]) |b| bytes += b;
 
@@ -1453,9 +1498,15 @@ pub const DiskTier = struct {
             .spec_bytes = spec_res.bytes,
             .spec_dflash = spec_res.dflash,
             .spec_mtp = spec_res.mtp,
+            .spec_chunk_bytes = spec_res.chunk_bytes,
+            .spec_inherited = spec_res.inherited,
+            .spec_tail_bytes = spec_res.tail_bytes,
             .qsa_history_bytes = if (qsa_res.inherited) inherited_qsa_bytes else qsa_res.bytes,
             .qsa_history_rows = if (qsa_res.inherited) inherited_qsa_rows else qsa_res.rows,
             .inherited_qsa = qsa_res.inherited,
+            .qsa_chunk_bytes = qsa_layout.chunk_bytes,
+            .qsa_chunk_inherited = qsa_layout.inherited,
+            .qsa_tail_bytes = qsa_layout.tail_bytes,
             .last_used = self.bump(),
         };
         errdefer {
@@ -1480,6 +1531,8 @@ pub const DiskTier = struct {
             self.allocator.free(e.chunk_bytes);
             self.allocator.free(e.ssm_positions);
             self.allocator.free(e.ssm_bytes);
+            self.allocator.free(e.spec_chunk_bytes);
+            self.allocator.free(e.qsa_chunk_bytes);
             e.* = new_entry;
         } else {
             // meta.json is the commit point: written last, atomically.
@@ -1491,9 +1544,10 @@ pub const DiskTier = struct {
 
         const wrote_mb = @as(f64, @floatFromInt(written_bytes)) / (1024.0 * 1024.0);
         const ms: u64 = sw.read() / std.time.ns_per_ms;
-        log.info("  [disk-cache] persisted {d}/{d} tokens (+{d} chunks, {d} ssm-cp, {d:.1} MB, {d}ms); resident={d:.1} MB ({d} entries)\n", .{
+        log.info("  [disk-cache] persisted {d}/{d} tokens (+{d} chunks, {d} ssm-cp, {d:.1} MB, {d}ms); resident={d:.1} MB ({d} entries); spec {d:.1} MB ({d} kept, {d} linked)\n", .{
             kv_len,                                                        kv_target,              chunks_done - keep, new_entry.ssm_positions.len, wrote_mb, ms,
             @as(f64, @floatFromInt(self.total_bytes)) / (1024.0 * 1024.0), self.entries.items.len,
+            @as(f64, @floatFromInt(spec_res.written)) / (1024.0 * 1024.0), spec_res.kept,          spec_res.linked,
         });
         // The one completion marker: every chunk and every wanted checkpoint is staged. A
         // bounded flush leaves it out and `disk_dirty` set. A write that already failed for this
@@ -1577,19 +1631,27 @@ pub const DiskTier = struct {
         const plan = planQsaHistory(ssm_checkpoints, e.inherited_qsa, e.qsa_history_rows, e.kv_len, own_qsa);
         var ssm_res = try self.persistSsmCheckpoints(e.id, dir_rel, @intCast(e.tokens.len), e.ssm_positions, e.ssm_bytes, ssm_checkpoints, &written_bytes, s, self.max_flush_bytes, qsaCoverOf(plan, ssm_checkpoints, own_qsa, e.inherited_qsa));
         errdefer ssm_res.deinit(self.allocator);
-        const qsa_res = try self.persistQsaHistory(dir_rel, plan, e.inherited_qsa, s);
+        var qsa_layout = try QsaLayout.of(self.allocator, e);
+        errdefer qsa_layout.deinit(self.allocator);
+        const qsa_res = try self.persistQsaHistory(dir_rel, plan, e.inherited_qsa, e.qsa_history_rows, &qsa_layout, s);
 
         // Captured before the sidecar write overwrites it: this path bills a delta.
         const old_spec_bytes: u64 = e.spec_bytes;
-        const old_qsa_billed: u64 = if (e.inherited_qsa) 0 else e.qsa_history_bytes;
+        const old_qsa_billed: u64 = entryQsaOwned(e);
         if (specWorkPending(e, dflash_snap, mtp_snap)) {
-            const spec_res: SpecSidecarResult = self.writeSpecSidecar(dir_rel, dflash_snap, mtp_snap, s) catch |err| blk: {
-                log.warn("  [disk-cache] spec persist failed: {s} — entry keeps its old spec\n", .{@errorName(err)});
-                break :blk .{ .bytes = e.spec_bytes, .dflash = e.spec_dflash, .mtp = e.spec_mtp };
+            // A failed v9 write may already have dropped chunks the old spec named, so a failure
+            // leaves the entry with no spec (a restore then drafts blind), never a stale one.
+            const spec_res: SpecSidecarResult = self.persistSpec(dir_rel, e.id, dflash_snap, mtp_snap, e, null, e.tokens, e.kv_len, s) catch |err| blk: {
+                log.warn("  [disk-cache] spec persist failed: {s} — entry keeps no spec\n", .{@errorName(err)});
+                break :blk .{};
             };
+            self.allocator.free(e.spec_chunk_bytes);
             e.spec_bytes = spec_res.bytes;
             e.spec_dflash = spec_res.dflash;
             e.spec_mtp = spec_res.mtp;
+            e.spec_chunk_bytes = spec_res.chunk_bytes;
+            e.spec_inherited = spec_res.inherited;
+            e.spec_tail_bytes = spec_res.tail_bytes;
         }
 
         // Recompute total bytes: chunks + token record are unchanged; only the
@@ -1597,8 +1659,14 @@ pub const DiskTier = struct {
         // Delta-based like the extend path; both non-chunk terms are in the delta.
         var delta: i64 = @as(i64, @intCast(e.spec_bytes)) - @as(i64, @intCast(old_spec_bytes));
         delta += bytesDelta(ssm_res.bytes, e.ssm_bytes);
-        const new_qsa_billed: u64 = if (qsa_res.inherited) 0 else qsa_res.bytes;
+        const new_qsa_billed: u64 = qsaOwnedBytes(qsa_res.inherited, qsa_res.bytes, qsa_layout.chunk_bytes, qsa_layout.inherited);
         delta += @as(i64, @intCast(new_qsa_billed)) - @as(i64, @intCast(old_qsa_billed));
+        // The directory's history files are now `qsa_layout`'s; the entry takes them over.
+        self.allocator.free(e.qsa_chunk_bytes);
+        e.qsa_chunk_bytes = qsa_layout.chunk_bytes;
+        e.qsa_chunk_inherited = qsa_layout.inherited;
+        e.qsa_tail_bytes = qsa_layout.tail_bytes;
+        qsa_layout = .{};
 
         self.allocator.free(e.ssm_positions);
         self.allocator.free(e.ssm_bytes);
@@ -1622,10 +1690,409 @@ pub const DiskTier = struct {
     // ── Spec-snapshot persistence (v4: dflash context / MTP history) ──
 
     const SpecSidecarResult = struct {
+        /// Bytes this entry owns: the single sidecar's size, or (v9) its own chunks + the tail.
         bytes: u64 = 0,
         dflash: ?SpecMeta = null,
         mtp: ?SpecMeta = null,
+        /// v9: per-chunk sizes, owned by the result until moved into an IndexEntry; empty = single file.
+        chunk_bytes: []u64 = &.{},
+        inherited: u32 = 0,
+        tail_bytes: u64 = 0,
+        /// For the persist log line: bytes this call wrote, chunks it kept in place or linked.
+        written: u64 = 0,
+        kept: u32 = 0,
+        linked: u32 = 0,
     };
+
+    /// Where a v9 spec write may take its leading chunks from: the entry it extends or updates
+    /// in place (same directory, the files stay) or a chunk-share donor (hard links).
+    const SpecReuse = struct {
+        id: u64,
+        same_dir: bool,
+        meta: SpecMeta,
+        chunk_bytes: []const u64,
+        inherited: u32,
+        /// Spec rows [0, safe_rows) of the source hold the state this commit's rows would.
+        safe_rows: u64,
+    };
+
+    /// The reuse entry `e` offers a spec write for `tokens`; null when it holds no chunked MTP spec.
+    fn specReuseOf(e: *const IndexEntry, same_dir: bool, tokens: []const u32, kv_limit: u64) ?SpecReuse {
+        if (e.spec_chunk_bytes.len == 0) return null;
+        const m = e.spec_mtp orelse return null;
+        var safe: u64 = m.step;
+        if (!same_dir) {
+            // MTP row i is (trunk hidden at base+i, token base+i+1), and the head's pooled row
+            // covers its rows one position later: a donor's row is ours only well inside the
+            // common prefix. Same directory = the record only grew, every row still holds.
+            const p: u64 = @min(@as(u64, commonPrefixLen(e.tokens, tokens)), kv_limit);
+            safe = if (p > m.base + 2) p - m.base - 2 else 0;
+        }
+        return .{ .id = e.id, .same_dir = same_dir, .meta = m, .chunk_bytes = e.spec_chunk_bytes, .inherited = e.spec_inherited, .safe_rows = safe };
+    }
+
+    fn specChunkPath(self: *DiskTier, dir: []const u8, c: u32) ![]u8 {
+        return std.fmt.allocPrint(self.allocator, "{s}/p{d:0>6}.safetensors", .{ dir, c });
+    }
+
+    /// Remove spec chunks [from, to) of `dir`: fenced first, so a staged write cannot land after
+    /// the delete, and deleted, never overwritten, so a donor's linked inode is never truncated.
+    fn deleteSpecChunks(self: *DiskTier, dir: []const u8, from: u32, to: u32) void {
+        var c = from;
+        while (c < to) : (c += 1) {
+            const p = self.specChunkPath(dir, c) catch continue;
+            defer self.allocator.free(p);
+            if (self.writer) |w| w.fence(p);
+            std.Io.Dir.deleteFileAbsolute(self.io, p) catch {};
+        }
+    }
+
+    /// Write `list` to `path` (absolute) through the staged writer (tmp + rename) or
+    /// synchronously; returns the file's size. Takes ownership of `path`. The synchronous save
+    /// truncates in place, so it deletes first: the name may be a hard link into a donor.
+    fn writeTensorFile(self: *DiskTier, path: []u8, list: []NamedTensor, meta: []const MetaPair, s: mlx.mlx_stream) !u64 {
+        if (self.writer) |w| {
+            const bytes = self.serializeSafetensors(list, meta, s) catch |err| {
+                self.allocator.free(path);
+                return err;
+            };
+            const n = bytes.len;
+            w.submit(path, bytes);
+            return n;
+        }
+        defer self.allocator.free(path);
+        std.Io.Dir.deleteFileAbsolute(self.io, path) catch {};
+        const tensor_map = mlx.mlx_map_string_to_array_new();
+        defer _ = mlx.mlx_map_string_to_array_free(tensor_map);
+        const meta_map = mlx.mlx_map_string_to_string_new();
+        defer _ = mlx.mlx_map_string_to_string_free(meta_map);
+        for (meta) |m| {
+            const kz = try std.fmt.allocPrint(self.allocator, "{s}\x00", .{m.key});
+            defer self.allocator.free(kz);
+            const vz = try std.fmt.allocPrint(self.allocator, "{s}\x00", .{m.value});
+            defer self.allocator.free(vz);
+            try mlx.check(mlx.mlx_map_string_to_string_insert(meta_map, @ptrCast(kz.ptr), @ptrCast(vz.ptr)));
+        }
+        for (list) |*t| {
+            const key_z = try std.fmt.allocPrint(self.allocator, "{s}\x00", .{t.key});
+            defer self.allocator.free(key_z);
+            try mlx.check(mlx.mlx_map_string_to_array_insert(tensor_map, @ptrCast(key_z.ptr), t.arr));
+        }
+        const path_z = try std.fmt.allocPrint(self.allocator, "{s}\x00", .{path});
+        defer self.allocator.free(path_z);
+        try mlx.check(mlx.mlx_save_safetensors(@ptrCast(path_z.ptr), tensor_map, meta_map));
+        return fileSize(self.io, path) orelse 0;
+    }
+
+    /// `buf` sliced to [r0, r1) along `axis` into `list` under `key` (owned by the list from here).
+    fn appendAxisSlice(self: *DiskTier, list: *std.ArrayList(NamedTensor), key: []u8, buf: mlx.mlx_array, axis: usize, r0: u32, r1: u32, s: mlx.mlx_stream) !void {
+        errdefer self.allocator.free(key);
+        const shape = mlx.getShape(buf);
+        if (shape.len > 4 or axis >= shape.len) return error.DiskCacheBadShape;
+        if (r0 >= r1 or @as(i64, shape[axis]) < @as(i64, r1)) return error.DiskCacheBadShape;
+        var st: [4]c_int = @splat(0);
+        var sp: [4]c_int = @splat(0);
+        const sd: [4]c_int = @splat(1);
+        for (shape, 0..) |d, i| sp[i] = d;
+        st[axis] = @intCast(r0);
+        sp[axis] = @intCast(r1);
+        var sliced = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(sliced);
+        try mlx.check(mlx.mlx_slice(&sliced, buf, &st, shape.len, &sp, shape.len, &sd, shape.len, s));
+        try list.append(self.allocator, .{ .key = key, .arr = sliced });
+    }
+
+    /// `arr` whole into `list` under `key` (a +1 handle; the list owns both from here).
+    fn appendWhole(self: *DiskTier, list: *std.ArrayList(NamedTensor), key: []u8, arr: mlx.mlx_array) !void {
+        errdefer self.allocator.free(key);
+        var owned = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(owned);
+        try mlx.check(mlx.mlx_array_set(&owned, arr));
+        try list.append(self.allocator, .{ .key = key, .arr = owned });
+    }
+
+    /// Hard-link the donor's first `want` landed spec chunks into `e<id>/`; returns how many.
+    /// Stops at the first chunk not landed or not linkable — the caller writes the rest.
+    fn linkSpecChunks(self: *DiskTier, r: SpecReuse, id: u64, want: u32) u32 {
+        var root_dir = std.Io.Dir.openDirAbsolute(self.io, self.root, .{}) catch return 0;
+        defer root_dir.close(self.io);
+        var c: u32 = 0;
+        while (c < want) : (c += 1) {
+            const old_abs = std.fmt.allocPrint(self.allocator, "{s}/e{d}/p{d:0>6}.safetensors", .{ self.root, r.id, c }) catch break;
+            defer self.allocator.free(old_abs);
+            if (!self.chunkLanded(old_abs, r.chunk_bytes[c])) break;
+            const old_sub = std.fmt.allocPrint(self.allocator, "e{d}/p{d:0>6}.safetensors", .{ r.id, c }) catch break;
+            defer self.allocator.free(old_sub);
+            const new_sub = std.fmt.allocPrint(self.allocator, "e{d}/p{d:0>6}.safetensors", .{ id, c }) catch break;
+            defer self.allocator.free(new_sub);
+            std.Io.Dir.hardLink(root_dir, old_sub, root_dir, new_sub, self.io, .{}) catch |err| {
+                log.warn("  [disk-cache] spec share: link e{d}/p{d} -> e{d} failed: {s} — writing it instead\n", .{ r.id, c, id, @errorName(err) });
+                break;
+            };
+        }
+        return c;
+    }
+
+    /// The commit's spec persistence: v9 chunks for an MTP-only snapshot whose geometry allows
+    /// it, the single v4 sidecar otherwise. `own` is the entry this commit extends or updates in
+    /// place (its directory is `dir`); `donor` a chunk-share donor of a new entry.
+    fn persistSpec(
+        self: *DiskTier,
+        dir: []const u8,
+        id: u64,
+        dflash: ?SpecCommit,
+        mtp: ?SpecCommit,
+        own: ?*const IndexEntry,
+        donor: ?*const IndexEntry,
+        tokens: []const u32,
+        kv_limit: u64,
+        s: mlx.mlx_stream,
+    ) !SpecSidecarResult {
+        const old_own: u32 = if (own) |e| @intCast(e.spec_chunk_bytes.len) else 0;
+        // No payload (the mid-prefill write-through): a v9 spec already on disk stays as it is.
+        // Its rows still hold for the shorter prefix it records (a restore adopts only what it
+        // needs), and the end-of-turn commit then rewrites only its last chunk instead of all of
+        // them — deleting it here made every turn rewrite the whole spec.
+        if (dflash == null and mtp == null) {
+            if (own) |e| {
+                if (e.spec_chunk_bytes.len > 0 and e.spec_mtp != null) {
+                    return .{
+                        .bytes = e.spec_bytes,
+                        .mtp = e.spec_mtp,
+                        .chunk_bytes = try self.allocator.dupe(u64, e.spec_chunk_bytes),
+                        .inherited = e.spec_inherited,
+                        .tail_bytes = e.spec_tail_bytes,
+                    };
+                }
+            }
+        }
+        if (dflash == null) {
+            if (mtp) |m| {
+                const reuse: ?SpecReuse = if (own) |e|
+                    specReuseOf(e, true, tokens, kv_limit)
+                else if (donor) |d|
+                    specReuseOf(d, false, tokens, kv_limit)
+                else
+                    null;
+                if (self.writeSpecChunked(dir, id, m, reuse, old_own, s)) |res| {
+                    return res;
+                } else |err| switch (err) {
+                    error.SpecNotChunkable => {},
+                    else => return err,
+                }
+            }
+        }
+        // The single sidecar (dflash, no payload, or a geometry the chunks cannot carry).
+        if (old_own > 0) self.deleteSpecChunks(dir, 0, old_own);
+        return self.writeSpecSidecar(dir, dflash, mtp, s);
+    }
+
+    /// v9: persist an MTP snapshot as `p<c>` position chunks (each layer's K/V rows and the head's
+    /// pooled bank rows for those positions) plus `spec.safetensors` holding the head's raw
+    /// leftovers. Whole chunks below `reuse.safe_rows` stay in place (same directory) or are
+    /// hard-linked (donor); only the rest is written. `old_own` = chunk files `dir` holds now.
+    fn writeSpecChunked(self: *DiskTier, dir: []const u8, id: u64, mtp: SpecCommit, reuse_in: ?SpecReuse, old_own: u32, s: mlx.mlx_stream) !SpecSidecarResult {
+        if (mtp.step == 0) return error.DiskCacheEmptyEntry;
+        const chunk: u32 = self.chunk_tokens;
+        const limit: u32 = @intCast(mtp.step);
+        // Head half: the single sidecar's eligibility rule (`insertSpecTensors`).
+        var head: ?SpecHeadMeta = null;
+        var pooled_rows: u32 = 0;
+        var ratio: u32 = 1;
+        if (mtp.head_aux) |a| {
+            const hist: c_int = if (a.qsa_rows > 0) a.qsa_rows else blk: {
+                if (a.aux_state.ctx == null) break :blk 0;
+                const sh = mlx.getShape(a.aux_state);
+                break :blk if (sh.len >= 2) sh[1] else 0;
+            };
+            if (hist == @as(c_int, @intCast(limit)) and a.aux_state.ctx != null) {
+                head = .{ .pos_base = mtp.head_pos_base, .ratio = a.qsa_ratio, .pooled = a.qsa_pooled.ctx != null, .rows = hist };
+                if (a.qsa_pooled.ctx != null) {
+                    const ps = mlx.getShape(a.qsa_pooled);
+                    if (ps.len != 3 or a.qsa_ratio <= 0) return error.SpecNotChunkable;
+                    ratio = @intCast(a.qsa_ratio);
+                    pooled_rows = @intCast(ps[1]);
+                    // Pooled row j covers rows [j*ratio, (j+1)*ratio): chunk-aligned, complete.
+                    if (chunk % ratio != 0 or pooled_rows != limit / ratio) return error.SpecNotChunkable;
+                }
+            }
+        }
+        const has_pooled = head != null and head.?.pooled;
+        const pchunk: u32 = chunk / ratio;
+        const n_chunks: u32 = (limit + chunk - 1) / chunk;
+        const full: u32 = limit / chunk;
+        const had_error = mlx.errorPending();
+        errdefer mlx.dropLatchedErrorUnless(had_error);
+
+        // Leading whole chunks a compatible source already holds for these rows.
+        var keep: u32 = 0;
+        var reuse: ?SpecReuse = null;
+        if (reuse_in) |r| compat: {
+            const m = r.meta;
+            if (m.base != mtp.base_pos or m.layers != mtp.entries.len or !std.meta.eql(m.quant, mtp.config)) break :compat;
+            if ((m.head == null) != (head == null)) break :compat;
+            if (m.head) |mh| {
+                const h = head.?;
+                if (mh.pos_base != h.pos_base or mh.ratio != h.ratio or mh.pooled != h.pooled) break :compat;
+            }
+            const src_full: u32 = @min(m.step / chunk, @as(u32, @intCast(r.chunk_bytes.len)));
+            keep = @min(@min(src_full, @as(u32, @intCast(@min(r.safe_rows / chunk, std.math.maxInt(u32))))), full);
+            reuse = r;
+        }
+        const same_dir = reuse != null and reuse.?.same_dir;
+        // In place: everything from `keep` on is rewritten or stale (a whole old chunk may be
+        // a hard link — deleting the name leaves the donor's inode alone).
+        self.deleteSpecChunks(dir, if (same_dir) keep else 0, old_own);
+        var inherited: u32 = 0;
+        var linked: u32 = 0;
+        if (reuse) |r| {
+            if (r.same_dir) {
+                inherited = @min(r.inherited, keep);
+            } else {
+                linked = self.linkSpecChunks(r, id, keep);
+                keep = linked;
+                inherited = linked;
+            }
+        }
+
+        var sizes = std.ArrayList(u64).empty;
+        errdefer sizes.deinit(self.allocator);
+        if (reuse) |r| try sizes.appendSlice(self.allocator, r.chunk_bytes[0..keep]);
+        const affine = mtp.config.scheme != .off;
+        const kinds = [_][]const u8{ "k", "v", "ks", "kb", "vs", "vb" };
+        var written: u64 = 0;
+        var c: u32 = keep;
+        while (c < n_chunks) : (c += 1) {
+            const r0: u32 = c * chunk;
+            const r1: u32 = @min(r0 + chunk, limit);
+            var list = std.ArrayList(NamedTensor).empty;
+            defer self.freeNamed(&list);
+            for (mtp.entries, 0..) |*entry, li| {
+                if (!entry.initialized) continue;
+                const arrs = [_]mlx.mlx_array{ entry.keys, entry.values, entry.keys_scales, entry.keys_biases, entry.values_scales, entry.values_biases };
+                const n_kinds: usize = if (affine) 6 else 2;
+                for (kinds[0..n_kinds], arrs[0..n_kinds]) |kind, arr| {
+                    try self.appendAxisSlice(&list, try std.fmt.allocPrint(self.allocator, "m{d}.{s}", .{ li, kind }), arr, 2, r0, r1, s);
+                }
+            }
+            if (has_pooled) {
+                const p0: u32 = c * pchunk;
+                const p1: u32 = @min(p0 + pchunk, pooled_rows);
+                if (p1 > p0) try self.appendAxisSlice(&list, try self.allocator.dupe(u8, "mh.pooled"), mtp.head_aux.?.qsa_pooled, 1, p0, p1, s);
+            }
+            const n = try self.writeTensorFile(try self.specChunkPath(dir, c), list.items, no_meta, s);
+            written += n;
+            try sizes.append(self.allocator, n);
+        }
+
+        // The tail: the head's raw leftover ring and checkpoint leftovers, rewritten every
+        // commit (KBs). No head = no tail file.
+        var tail_bytes: u64 = 0;
+        const tail_path = try std.fmt.allocPrint(self.allocator, "{s}/spec.safetensors", .{dir});
+        if (head) |*h| {
+            var list = std.ArrayList(NamedTensor).empty;
+            defer self.freeNamed(&list);
+            const a = mtp.head_aux.?;
+            self.appendWhole(&list, try self.allocator.dupe(u8, "mh.aux"), a.aux_state) catch |err| {
+                self.allocator.free(tail_path);
+                return err;
+            };
+            for (mtp.head_marks) |mk| {
+                if (mk.rows.ctx == null or mk.pos > h.rows) continue;
+                if (h.mark_count == transformer_mod.QSA_HEAD_MARKS_MAX) break;
+                const key = std.fmt.allocPrint(self.allocator, "mh.lv{d}", .{h.mark_count}) catch |err| {
+                    self.allocator.free(tail_path);
+                    return err;
+                };
+                self.appendWhole(&list, key, mk.rows) catch |err| {
+                    self.allocator.free(tail_path);
+                    return err;
+                };
+                h.marks[h.mark_count] = mk.pos;
+                h.mark_count += 1;
+            }
+            tail_bytes = try self.writeTensorFile(tail_path, list.items, no_meta, s);
+            written += tail_bytes;
+        } else {
+            defer self.allocator.free(tail_path);
+            if (self.writer) |w| w.fence(tail_path);
+            std.Io.Dir.deleteFileAbsolute(self.io, tail_path) catch {};
+        }
+
+        const chunk_bytes = try sizes.toOwnedSlice(self.allocator);
+        var own: u64 = tail_bytes;
+        for (chunk_bytes[inherited..]) |b| own += b;
+        return .{
+            .bytes = own,
+            .mtp = .{ .base = mtp.base_pos, .step = limit, .layers = @intCast(mtp.entries.len), .quant = mtp.config, .head = head },
+            .chunk_bytes = chunk_bytes,
+            .inherited = inherited,
+            .tail_bytes = tail_bytes,
+            .written = written,
+            .kept = if (same_dir) keep else 0,
+            .linked = linked,
+        };
+    }
+
+    /// v9 restore half: concatenate key `key_z` across the loaded chunk maps along `axis` into
+    /// `out`. Absent from the first chunk = absent (an uninitialized layer). `optional_tail`
+    /// lets only the last chunk lack it (a pooled bank whose last rows are not complete yet).
+    fn concatSpecKey(self: *DiskTier, maps: []const mlx.mlx_map_string_to_array, key_z: [:0]const u8, axis: c_int, want_rows: i64, optional_tail: bool, out: mlx.mlx_map_string_to_array, cpu: mlx.mlx_stream) !void {
+        _ = self;
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var rows: i64 = 0;
+        for (maps, 0..) |m, c| {
+            var arr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(arr);
+            if (mlx.mlx_map_string_to_array_get(&arr, m, key_z.ptr) != 0) {
+                if (c == 0) return; // layer absent
+                if (optional_tail and c == maps.len - 1) break;
+                return error.DiskCacheCorruptSpec;
+            }
+            const sh = mlx.getShape(arr);
+            if (@as(usize, @intCast(axis)) >= sh.len) return error.DiskCacheCorruptSpec;
+            rows += sh[@intCast(axis)];
+            try mlx.check(mlx.mlx_vector_array_append_value(vec, arr));
+        }
+        if (rows != want_rows) return error.DiskCacheCorruptSpec;
+        var joined = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(joined);
+        try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, axis, cpu));
+        try mlx.check(mlx.mlx_map_string_to_array_insert(out, key_z.ptr, joined));
+    }
+
+    /// v9 restore: the tensor map the single sidecar would hold, assembled from `e`'s chunks
+    /// into `out` (which already holds the tail's tensors).
+    fn assembleSpecChunks(self: *DiskTier, e: *const IndexEntry, meta: SpecMeta, layers: usize, out: mlx.mlx_map_string_to_array, cpu: mlx.mlx_stream) !void {
+        const n = e.spec_chunk_bytes.len;
+        const maps = try self.allocator.alloc(mlx.mlx_map_string_to_array, n);
+        defer self.allocator.free(maps);
+        var loaded: usize = 0;
+        defer {
+            for (maps[0..loaded]) |m| _ = mlx.mlx_map_string_to_array_free(m);
+        }
+        while (loaded < n) {
+            const path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/p{d:0>6}.safetensors\x00", .{ self.root, e.id, loaded });
+            defer self.allocator.free(path);
+            maps[loaded] = mlx.mlx_map_string_to_array_new();
+            loaded += 1;
+            var mm = mlx.mlx_map_string_to_string_new();
+            defer _ = mlx.mlx_map_string_to_string_free(mm);
+            try mlx.check(mlx.mlx_load_safetensors(&maps[loaded - 1], &mm, @ptrCast(path.ptr), cpu));
+        }
+        const kinds: []const []const u8 = if (meta.quant.scheme == .off) &.{ "k", "v" } else &.{ "k", "v", "ks", "kb", "vs", "vb" };
+        for (0..layers) |li| {
+            for (kinds) |kind| {
+                const key = try std.fmt.allocPrintSentinel(self.allocator, "m{d}.{s}", .{ li, kind }, 0);
+                defer self.allocator.free(key);
+                try self.concatSpecKey(maps, key, 2, meta.step, false, out, cpu);
+            }
+        }
+        if (meta.head) |h| {
+            if (h.pooled and h.ratio > 0) try self.concatSpecKey(maps, "mh.pooled", 1, @divFloor(@as(i64, meta.step), h.ratio), true, out, cpu);
+        }
+    }
 
     /// Does this commit carry a spec payload the entry lacks? Mirrors
     /// `ssmWorkPending`'s role for the superseded no-op decision. A present
@@ -1639,7 +2106,11 @@ pub const DiskTier = struct {
                 (e.spec_mtp == null or e.spec_mtp.?.head == null)) or
             // A sidecar written under another KV scheme is declined at restore, so it
             // must be rewritten or the entry would draft blind forever.
-            (mtp != null and e.spec_mtp != null and !std.meta.eql(e.spec_mtp.?.quant, mtp.?.config));
+            (mtp != null and e.spec_mtp != null and !std.meta.eql(e.spec_mtp.?.quant, mtp.?.config)) or
+            // v9 keeps a chunked spec through payload-less commits (`persistSpec`), so a present
+            // one can trail the record: it is brought up to the commit's length.
+            (mtp != null and e.spec_mtp != null and e.spec_chunk_bytes.len > 0 and
+                (e.spec_mtp.?.base != mtp.?.base_pos or e.spec_mtp.?.step < mtp.?.step));
     }
 
     /// Write (or delete) the entry's ONE spec sidecar from this commit's
@@ -1795,7 +2266,19 @@ pub const DiskTier = struct {
         defer _ = mlx.mlx_map_string_to_array_free(tensor_map);
         var meta_map = mlx.mlx_map_string_to_string_new();
         defer _ = mlx.mlx_map_string_to_string_free(meta_map);
-        mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, @ptrCast(path.ptr), cpu)) catch return null;
+        if (e.spec_chunk_bytes.len > 0) {
+            // v9: the tail (if any) first, then the chunks concatenated into the same map.
+            if (which != .mtp) return null;
+            if (e.spec_tail_bytes > 0) {
+                mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, @ptrCast(path.ptr), cpu)) catch return null;
+            }
+            self.assembleSpecChunks(e, meta, expected_layers, tensor_map, cpu) catch |err| {
+                log.info("  [disk-cache] e{d}: spec chunks unusable ({s}) — drafting blind\n", .{ e.id, @errorName(err) });
+                return null;
+            };
+        } else {
+            mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, @ptrCast(path.ptr), cpu)) catch return null;
+        }
 
         const prefix: []const u8 = switch (which) {
             .dflash => "d",
@@ -2486,7 +2969,20 @@ pub const DiskTier = struct {
         return fileSize(self.io, path[0 .. path.len - 1]) orelse 0;
     }
 
+    /// Entry `e`'s indexer history, from the single file or (v9) the tail plus its chunks.
+    fn loadQsaHistory(self: *DiskTier, e: *const IndexEntry, n_layers: usize) !transformer_mod.SSMCheckpoint {
+        return self.loadQsaHistoryImpl(e.id, n_layers, e.qsa_chunk_bytes.len);
+    }
+
+    /// By directory id: the indexed entry's layout when it is indexed, else the single file.
     fn loadQsaHistoryFile(self: *DiskTier, id: u64, n_layers: usize) !transformer_mod.SSMCheckpoint {
+        for (self.entries.items) |*e| {
+            if (e.id == id) return self.loadQsaHistory(e, n_layers);
+        }
+        return self.loadQsaHistoryImpl(id, n_layers, 0);
+    }
+
+    fn loadQsaHistoryImpl(self: *DiskTier, id: u64, n_layers: usize, n_chunks: usize) !transformer_mod.SSMCheckpoint {
         const cpu = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(cpu);
         const path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors\x00", .{ self.root, id });
@@ -2497,6 +2993,7 @@ pub const DiskTier = struct {
         var meta_map = mlx.mlx_map_string_to_string_new();
         defer _ = mlx.mlx_map_string_to_string_free(meta_map);
         try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, @ptrCast(path.ptr), cpu));
+        if (n_chunks > 0) try self.assembleQsaChunks(id, n_layers, n_chunks, tensor_map, meta_map, cpu);
 
         const layers = try self.allocator.alloc(transformer_mod.SSMCacheEntrySnapshot, n_layers);
         for (layers) |*l| l.* = .{
@@ -2611,11 +3108,19 @@ pub const DiskTier = struct {
         return if (qsa_entry) plan.rows() else null;
     }
 
-    fn persistQsaHistory(self: *DiskTier, dir_rel: []const u8, plan: QsaPlan, inherited: bool, s: mlx.mlx_stream) !QsaHistoryResult {
+    /// `layout` is the history `dir_rel` holds now (the entry's own, or a donor's just linked) and
+    /// becomes the one it holds after; `safe_rows` = the rows of it that are this entry's.
+    fn persistQsaHistory(self: *DiskTier, dir_rel: []const u8, plan: QsaPlan, inherited: bool, safe_rows: u32, layout: *QsaLayout, s: mlx.mlx_stream) !QsaHistoryResult {
         const w = switch (plan) {
             .keep => |k| return k,
             .write => |wr| wr,
         };
+        if (try self.writeQsaHistoryChunked(dir_rel, w.src, w.rows, safe_rows, layout, s)) |bytes| {
+            return .{ .bytes = bytes, .rows = w.rows, .inherited = false };
+        }
+        // The single file: whatever chunks the directory held go first.
+        self.deleteNamedChunks(dir_rel, 'q', 0, @intCast(layout.chunk_bytes.len));
+        layout.deinit(self.allocator);
         if (inherited) {
             const qpath = try std.fmt.allocPrint(self.allocator, "{s}/qsa.safetensors", .{dir_rel});
             defer self.allocator.free(qpath);
@@ -2624,6 +3129,156 @@ pub const DiskTier = struct {
         }
         const bytes = try self.writeQsaHistoryFile(dir_rel, w.src, s);
         return .{ .bytes = bytes, .rows = w.rows, .inherited = false };
+    }
+
+    /// v9 indexer-history layout of one entry directory. `chunk_bytes` owned.
+    const QsaLayout = struct {
+        chunk_bytes: []u64 = &.{},
+        inherited: u32 = 0,
+        tail_bytes: u64 = 0,
+
+        fn deinit(self: *QsaLayout, a: std.mem.Allocator) void {
+            a.free(self.chunk_bytes);
+            self.* = .{};
+        }
+
+        fn of(a: std.mem.Allocator, e: *const IndexEntry) !QsaLayout {
+            return .{ .chunk_bytes = try a.dupe(u64, e.qsa_chunk_bytes), .inherited = e.qsa_chunk_inherited, .tail_bytes = e.qsa_tail_bytes };
+        }
+    };
+
+    /// The bytes of a history this entry owns: none of a whole inherited one, else all but the
+    /// leading chunks it links from a donor.
+    fn qsaOwnedBytes(inherited: bool, total: u64, chunk_bytes: []const u64, chunk_inherited: u32) u64 {
+        if (inherited) return 0;
+        var linked: u64 = 0;
+        for (chunk_bytes[0..@min(chunk_inherited, chunk_bytes.len)]) |b| linked += b;
+        return total -| linked;
+    }
+
+    fn entryQsaOwned(e: *const IndexEntry) u64 {
+        return qsaOwnedBytes(e.inherited_qsa, e.qsa_history_bytes, e.qsa_chunk_bytes, e.qsa_chunk_inherited);
+    }
+
+    /// Fence + delete `<dir>/<letter><c>` for c in [from, to) — never overwrite a possible link.
+    fn deleteNamedChunks(self: *DiskTier, dir: []const u8, letter: u8, from: u32, to: u32) void {
+        var c = from;
+        while (c < to) : (c += 1) {
+            const p = std.fmt.allocPrint(self.allocator, "{s}/{c}{d:0>6}.safetensors", .{ dir, letter, c }) catch continue;
+            defer self.allocator.free(p);
+            if (self.writer) |w| w.fence(p);
+            std.Io.Dir.deleteFileAbsolute(self.io, p) catch {};
+        }
+    }
+
+    /// v9: write `src`'s indexer history as `q<c>` chunks of each layer's pooled bank plus the
+    /// tail (raw leftovers + rows/ratio). Whole chunks below `safe_rows` that `layout` already
+    /// holds stay. Null = a geometry the chunks cannot carry (the caller writes the single file).
+    fn writeQsaHistoryChunked(self: *DiskTier, dir: []const u8, src: *const transformer_mod.SSMCheckpoint, rows: u32, safe_rows: u32, layout: *QsaLayout, s: mlx.mlx_stream) !?u64 {
+        const chunk: u32 = self.chunk_tokens;
+        // `ratio` is what the single file records (the first layer with any QSA state; the loader
+        // stamps it on every layer); `pool_ratio` is the pooled layers' own, the chunk geometry.
+        var ratio: c_int = 0;
+        var pool_ratio: c_int = 0;
+        var pooled_rows: ?u32 = null;
+        for (src.layers) |*l| {
+            if (ratio == 0 and (l.aux_state.ctx != null or l.qsa_pooled.ctx != null)) ratio = l.qsa_ratio;
+            if (l.qsa_pooled.ctx == null) continue;
+            if (pool_ratio == 0) pool_ratio = l.qsa_ratio;
+            if (l.qsa_ratio != pool_ratio) return null;
+            const sh = mlx.getShape(l.qsa_pooled);
+            if (sh.len != 3) return null;
+            const pr: u32 = @intCast(sh[1]);
+            if (pooled_rows) |p| {
+                if (p != pr) return null;
+            } else pooled_rows = pr;
+        }
+        const prow = pooled_rows orelse return null;
+        // A history on a pooled-block boundary has no raw leftover: the tail is then metadata only.
+        if (pool_ratio <= 0) return null;
+        const r: u32 = @intCast(pool_ratio);
+        // Pooled row j covers positions [j*ratio, (j+1)*ratio): chunk-aligned and complete.
+        if (chunk % r != 0 or prow != rows / r) return null;
+        const pchunk: u32 = chunk / r;
+        const n_chunks: u32 = (prow + pchunk - 1) / pchunk;
+        const full: u32 = prow / pchunk;
+        const had_error = mlx.errorPending();
+        errdefer mlx.dropLatchedErrorUnless(had_error);
+
+        const old_n: u32 = @intCast(layout.chunk_bytes.len);
+        const keep: u32 = @min(@min(old_n, safe_rows / chunk), full);
+        self.deleteNamedChunks(dir, 'q', keep, old_n);
+        var sizes = std.ArrayList(u64).empty;
+        errdefer sizes.deinit(self.allocator);
+        try sizes.appendSlice(self.allocator, layout.chunk_bytes[0..keep]);
+        var c: u32 = keep;
+        while (c < n_chunks) : (c += 1) {
+            const p0: u32 = c * pchunk;
+            const p1: u32 = @min(p0 + pchunk, prow);
+            var list = std.ArrayList(NamedTensor).empty;
+            defer self.freeNamed(&list);
+            for (src.layers, 0..) |*l, li| {
+                if (l.qsa_pooled.ctx == null) continue;
+                try self.appendAxisSlice(&list, try std.fmt.allocPrint(self.allocator, "l{d}.pooled", .{li}), l.qsa_pooled, 1, p0, p1, s);
+            }
+            const path = try std.fmt.allocPrint(self.allocator, "{s}/q{d:0>6}.safetensors", .{ dir, c });
+            try sizes.append(self.allocator, try self.writeTensorFile(path, list.items, no_meta, s));
+        }
+
+        var list = std.ArrayList(NamedTensor).empty;
+        defer self.freeNamed(&list);
+        for (src.layers, 0..) |*l, li| {
+            if (l.aux_state.ctx == null) continue;
+            try self.appendWhole(&list, try std.fmt.allocPrint(self.allocator, "l{d}.aux", .{li}), l.aux_state);
+        }
+        var rows_buf: [16]u8 = undefined;
+        var ratio_buf: [16]u8 = undefined;
+        var pool_buf: [16]u8 = undefined;
+        const meta = [_]MetaPair{
+            .{ .key = "qsa_rows", .value = try std.fmt.bufPrint(&rows_buf, "{d}", .{rows}) },
+            .{ .key = "qsa_ratio", .value = try std.fmt.bufPrint(&ratio_buf, "{d}", .{ratio}) },
+            .{ .key = "qsa_pool_ratio", .value = try std.fmt.bufPrint(&pool_buf, "{d}", .{pool_ratio}) },
+        };
+        const tail = try self.writeTensorFile(try std.fmt.allocPrint(self.allocator, "{s}/qsa.safetensors", .{dir}), list.items, &meta, s);
+
+        const new_sizes = try sizes.toOwnedSlice(self.allocator);
+        var total: u64 = tail;
+        for (new_sizes) |b| total += b;
+        const inherited = @min(layout.inherited, keep);
+        layout.deinit(self.allocator);
+        layout.* = .{ .chunk_bytes = new_sizes, .inherited = inherited, .tail_bytes = tail };
+        return total;
+    }
+
+    /// v9 restore half: each layer's pooled bank concatenated from entry `id`'s chunks into `out`.
+    fn assembleQsaChunks(self: *DiskTier, id: u64, n_layers: usize, n_chunks: usize, out: mlx.mlx_map_string_to_array, meta_map: mlx.mlx_map_string_to_string, cpu: mlx.mlx_stream) !void {
+        var rows_c: [*:0]const u8 = undefined;
+        var ratio_c: [*:0]const u8 = undefined;
+        if (mlx.mlx_map_string_to_string_get(&rows_c, meta_map, "qsa_rows") != 0) return error.DiskCacheCorruptSsm;
+        if (mlx.mlx_map_string_to_string_get(&ratio_c, meta_map, "qsa_pool_ratio") != 0) return error.DiskCacheCorruptSsm;
+        const rows = std.fmt.parseInt(i64, std.mem.span(rows_c), 10) catch return error.DiskCacheCorruptSsm;
+        const ratio = std.fmt.parseInt(i64, std.mem.span(ratio_c), 10) catch return error.DiskCacheCorruptSsm;
+        if (ratio <= 0) return error.DiskCacheCorruptSsm;
+        const maps = try self.allocator.alloc(mlx.mlx_map_string_to_array, n_chunks);
+        defer self.allocator.free(maps);
+        var loaded: usize = 0;
+        defer {
+            for (maps[0..loaded]) |m| _ = mlx.mlx_map_string_to_array_free(m);
+        }
+        while (loaded < n_chunks) {
+            const path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/q{d:0>6}.safetensors\x00", .{ self.root, id, loaded });
+            defer self.allocator.free(path);
+            maps[loaded] = mlx.mlx_map_string_to_array_new();
+            loaded += 1;
+            var mm = mlx.mlx_map_string_to_string_new();
+            defer _ = mlx.mlx_map_string_to_string_free(mm);
+            try mlx.check(mlx.mlx_load_safetensors(&maps[loaded - 1], &mm, @ptrCast(path.ptr), cpu));
+        }
+        for (0..n_layers) |li| {
+            const key = try std.fmt.allocPrintSentinel(self.allocator, "l{d}.pooled", .{li}, 0);
+            defer self.allocator.free(key);
+            try self.concatSpecKey(maps, key, 1, @divFloor(rows, ratio), true, out, cpu);
+        }
     }
 
     fn deleteSsmFile(self: *DiskTier, id: u64, pos: u32) void {
@@ -2679,20 +3334,9 @@ pub const DiskTier = struct {
         const dir_abs = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, e.id }) catch return e.bytes;
         defer self.allocator.free(dir_abs);
         if (self.writer) |w| w.fence(dir_abs);
-        var freed: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes;
+        var freed: u64 = @as(u64, e.tokens.len) * 4 + self.specBytesOnDisk(e, null);
         for (e.ssm_bytes) |b| freed += b;
-        if (e.qsa_history_bytes > 0) {
-            if (std.fmt.allocPrint(self.allocator, "{s}qsa.safetensors", .{dir_abs})) |qp| {
-                defer self.allocator.free(qp);
-                if (statFile(self.io, qp)) |st| {
-                    if (st.nlink <= 1) freed += st.size;
-                } else if (!e.inherited_qsa) {
-                    freed += e.qsa_history_bytes;
-                }
-            } else |_| {
-                if (!e.inherited_qsa) freed += e.qsa_history_bytes;
-            }
-        }
+        freed += self.qsaBytesOnDisk(e, null);
         for (e.chunk_bytes, 0..) |cb, i| {
             const cp = std.fmt.allocPrint(self.allocator, "{s}c{d:0>6}.safetensors", .{ dir_abs, i }) catch {
                 freed += cb;
@@ -2762,24 +3406,61 @@ pub const DiskTier = struct {
         return linked;
     }
 
-    fn linkInheritedQsa(self: *DiskTier, d: ChunkDonor, id: u64) bool {
+    /// Link the donor's whole indexer history into `e<id>/`: the single file, or (v9) the tail and
+    /// every chunk. Null = not linked (nothing left behind); else the layout now in the directory.
+    fn linkInheritedQsa(self: *DiskTier, d: ChunkDonor, id: u64) ?QsaLayout {
         const donor = &self.entries.items[d.idx];
-        if (donor.qsa_history_bytes == 0 or donor.qsa_history_rows == 0) return false;
-        const old_abs = std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors", .{ self.root, d.id }) catch return false;
-        defer self.allocator.free(old_abs);
-        if (!self.chunkLanded(old_abs, donor.qsa_history_bytes)) return false;
-        var root_dir = std.Io.Dir.openDirAbsolute(self.io, self.root, .{}) catch return false;
+        if (donor.qsa_history_bytes == 0 or donor.qsa_history_rows == 0) return null;
+        const chunked = donor.qsa_chunk_bytes.len > 0;
+        var root_dir = std.Io.Dir.openDirAbsolute(self.io, self.root, .{}) catch return null;
         defer root_dir.close(self.io);
-        const old_sub = std.fmt.allocPrint(self.allocator, "e{d}/qsa.safetensors", .{d.id}) catch return false;
-        defer self.allocator.free(old_sub);
-        const new_sub = std.fmt.allocPrint(self.allocator, "e{d}/qsa.safetensors", .{id}) catch return false;
-        defer self.allocator.free(new_sub);
-        std.Io.Dir.hardLink(root_dir, old_sub, root_dir, new_sub, self.io, .{}) catch |err| {
-            log.warn("  [disk-cache] chunk share: link e{d}/qsa -> e{d} failed: {s} — writing the history instead\n", .{ d.id, id, @errorName(err) });
-            return false;
+        // Every file must have landed before any is linked: a partial history is no history.
+        const n: u32 = @intCast(donor.qsa_chunk_bytes.len);
+        var c: u32 = 0;
+        while (c <= n) : (c += 1) {
+            const old_abs = (if (c < n)
+                std.fmt.allocPrint(self.allocator, "{s}/e{d}/q{d:0>6}.safetensors", .{ self.root, d.id, c })
+            else
+                std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors", .{ self.root, d.id })) catch return null;
+            defer self.allocator.free(old_abs);
+            const want = if (c < n) donor.qsa_chunk_bytes[c] else if (chunked) donor.qsa_tail_bytes else donor.qsa_history_bytes;
+            if (!self.chunkLanded(old_abs, want)) return null;
+        }
+        c = 0;
+        while (c <= n) : (c += 1) {
+            const old_sub = (if (c < n)
+                std.fmt.allocPrint(self.allocator, "e{d}/q{d:0>6}.safetensors", .{ d.id, c })
+            else
+                std.fmt.allocPrint(self.allocator, "e{d}/qsa.safetensors", .{d.id})) catch break;
+            defer self.allocator.free(old_sub);
+            const new_sub = (if (c < n)
+                std.fmt.allocPrint(self.allocator, "e{d}/q{d:0>6}.safetensors", .{ id, c })
+            else
+                std.fmt.allocPrint(self.allocator, "e{d}/qsa.safetensors", .{id})) catch break;
+            defer self.allocator.free(new_sub);
+            std.Io.Dir.hardLink(root_dir, old_sub, root_dir, new_sub, self.io, .{}) catch |err| {
+                log.warn("  [disk-cache] chunk share: link e{d}/qsa -> e{d} failed: {s} — writing the history instead\n", .{ d.id, id, @errorName(err) });
+                break;
+            };
+        }
+        if (c <= n) {
+            // Unwind: the caller writes its own history into a clean directory.
+            const dir = std.fmt.allocPrint(self.allocator, "{s}/e{d}", .{ self.root, id }) catch return null;
+            defer self.allocator.free(dir);
+            self.deleteNamedChunks(dir, 'q', 0, @min(c, n)); // the tail is linked last
+            return null;
+        }
+        const sizes = self.allocator.dupe(u64, donor.qsa_chunk_bytes) catch {
+            const dir = std.fmt.allocPrint(self.allocator, "{s}/e{d}", .{ self.root, id }) catch return null;
+            defer self.allocator.free(dir);
+            self.deleteNamedChunks(dir, 'q', 0, n);
+            const tp = std.fmt.allocPrint(self.allocator, "{s}/qsa.safetensors", .{dir}) catch return null;
+            defer self.allocator.free(tp);
+            std.Io.Dir.deleteFileAbsolute(self.io, tp) catch {};
+            return null;
         };
-        log.info("  [disk-cache] chunk share: e{d} inherits qsa history from e{d} by hard link\n", .{ id, d.id });
-        return true;
+        log.info("  [disk-cache] chunk share: e{d} inherits qsa history from e{d} by hard link ({d} chunks)\n", .{ id, d.id, n });
+        return .{ .chunk_bytes = sizes, .inherited = n, .tail_bytes = donor.qsa_tail_bytes };
     }
 
     /// Has a chunk file landed: final name, recorded size, and no write to it queued or in flight?
@@ -2863,6 +3544,7 @@ pub const DiskTier = struct {
     /// claim: an older reader accepts only 2..4, so stamping v6 unconditionally made a binary
     /// downgrade discard the whole tier. v6 = inherited chunks, v5 = the MTP head's QSA half.
     fn metaVersionFor(e: IndexEntry) u8 {
+        if (e.spec_chunk_bytes.len > 0 or e.qsa_chunk_bytes.len > 0) return 9;
         if (e.qsa_history_rows > 0 or e.qsa_history_bytes > 0) return 8;
         if (e.inherited_chunks > 0) return 6;
         if (e.spec_mtp) |m| if (m.head) |h| return if (h.mark_count > 0) 8 else 5;
@@ -2900,15 +3582,34 @@ pub const DiskTier = struct {
         }
         try out.appendSlice(a, "]");
         if (e.qsa_history_rows > 0 or e.qsa_history_bytes > 0) {
-            try out.print(a, ",\"qsa_history\":{{\"bytes\":{d},\"rows\":{d},\"inherited\":{}}}", .{
+            try out.print(a, ",\"qsa_history\":{{\"bytes\":{d},\"rows\":{d},\"inherited\":{}", .{
                 e.qsa_history_bytes,
                 e.qsa_history_rows,
                 e.inherited_qsa,
             });
+            // v9: "bytes" is the whole history (tail + chunks); the leading `chunk_inherited` link a donor's.
+            if (e.qsa_chunk_bytes.len > 0) {
+                try out.print(a, ",\"tail\":{d},\"chunk_inherited\":{d},\"chunks\":[", .{ e.qsa_tail_bytes, e.qsa_chunk_inherited });
+                for (e.qsa_chunk_bytes, 0..) |cb, i| {
+                    if (i > 0) try out.appendSlice(a, ",");
+                    try out.print(a, "{d}", .{cb});
+                }
+                try out.appendSlice(a, "]");
+            }
+            try out.appendSlice(a, "}");
         }
         // v4: spec snapshots (dflash context / MTP history); a size mismatch drops only the spec.
-        if (e.spec_bytes > 0 and (e.spec_dflash != null or e.spec_mtp != null)) {
+        if ((e.spec_bytes > 0 or e.spec_chunk_bytes.len > 0) and (e.spec_dflash != null or e.spec_mtp != null)) {
             try out.print(a, ",\"spec\":{{\"bytes\":{d}", .{e.spec_bytes});
+            // v9: position chunks + tail; "bytes" is what the entry owns (inherited chunks bill 0).
+            if (e.spec_chunk_bytes.len > 0) {
+                try out.print(a, ",\"tail\":{d},\"inherited\":{d},\"chunks\":[", .{ e.spec_tail_bytes, e.spec_inherited });
+                for (e.spec_chunk_bytes, 0..) |cb, i| {
+                    if (i > 0) try out.appendSlice(a, ",");
+                    try out.print(a, "{d}", .{cb});
+                }
+                try out.appendSlice(a, "]");
+            }
             if (e.spec_dflash) |sm| try writeSpecMetaJson(a, out, "dflash", sm);
             if (e.spec_mtp) |sm| try writeSpecMetaJson(a, out, "mtp", sm);
             try out.appendSlice(a, "}");
@@ -2975,30 +3676,70 @@ pub const DiskTier = struct {
 
     /// Re-bill a scanned entry's chunk files against the inodes already counted this scan: the
     /// first entry to see an inode pays for it.
-    fn billChunksOnce(self: *DiskTier, e: *IndexEntry, seen: *std.AutoHashMap(u64, void)) void {
-        var billed: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes;
-        for (e.ssm_bytes) |b| billed += b;
-        if (e.qsa_history_bytes > 0) {
-            if (std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors", .{ self.root, e.id })) |qp| {
-                defer self.allocator.free(qp);
-                if (statFile(self.io, qp)) |st| {
-                    if (st.nlink <= 1) {
-                        billed += st.size;
-                    } else {
-                        const ino: u64 = @intCast(st.inode);
-                        if (seen.getOrPut(ino)) |gop| {
-                            if (!gop.found_existing) billed += st.size;
-                        } else |_| {
-                            billed += st.size;
-                        }
-                    }
-                } else if (!e.inherited_qsa) {
-                    billed += e.qsa_history_bytes;
-                }
-            } else |_| {
-                if (!e.inherited_qsa) billed += e.qsa_history_bytes;
+    /// The spec's share of `e` on disk: the single sidecar, or the v9 tail plus each chunk file
+    /// nobody else links — or, with `seen` (a scan's re-bill), whose inode is not billed yet.
+    fn specBytesOnDisk(self: *DiskTier, e: *const IndexEntry, seen: ?*std.AutoHashMap(u64, void)) u64 {
+        if (e.spec_chunk_bytes.len == 0) return e.spec_bytes;
+        var n: u64 = e.spec_tail_bytes;
+        for (e.spec_chunk_bytes, 0..) |cb, c| {
+            const p = std.fmt.allocPrint(self.allocator, "{s}/e{d}/p{d:0>6}.safetensors", .{ self.root, e.id, c }) catch {
+                if (c >= e.spec_inherited) n += cb;
+                continue;
+            };
+            defer self.allocator.free(p);
+            const st = statFile(self.io, p) orelse {
+                if (c >= e.spec_inherited) n += cb;
+                continue;
+            };
+            if (st.nlink <= 1) {
+                n += st.size;
+                continue;
             }
+            const sn = seen orelse continue; // linked elsewhere: removing this name frees nothing
+            const gop = sn.getOrPut(@intCast(st.inode)) catch {
+                n += st.size;
+                continue;
+            };
+            if (!gop.found_existing) n += st.size;
         }
+        return n;
+    }
+
+    /// One history file's share: its size when nobody else links it (or, with `seen`, when this
+    /// scan has not billed its inode yet); `fallback` when it cannot be stat'ed.
+    fn linkedFileShare(self: *DiskTier, path: []const u8, seen: ?*std.AutoHashMap(u64, void), fallback: u64) u64 {
+        const st = statFile(self.io, path) orelse return fallback;
+        if (st.nlink <= 1) return st.size;
+        const sn = seen orelse return 0;
+        const gop = sn.getOrPut(@intCast(st.inode)) catch return st.size;
+        return if (gop.found_existing) 0 else st.size;
+    }
+
+    /// The indexer history's share of `e` on disk (see `specBytesOnDisk`).
+    fn qsaBytesOnDisk(self: *DiskTier, e: *const IndexEntry, seen: ?*std.AutoHashMap(u64, void)) u64 {
+        if (e.qsa_history_bytes == 0) return 0;
+        const chunked = e.qsa_chunk_bytes.len > 0;
+        var n: u64 = 0;
+        const tp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors", .{ self.root, e.id }) catch return entryQsaOwned(e);
+        defer self.allocator.free(tp);
+        const tail_fb: u64 = if (e.inherited_qsa) 0 else if (chunked) e.qsa_tail_bytes else e.qsa_history_bytes;
+        n += self.linkedFileShare(tp, seen, tail_fb);
+        for (e.qsa_chunk_bytes, 0..) |cb, c| {
+            const fb: u64 = if (e.inherited_qsa or c < e.qsa_chunk_inherited) 0 else cb;
+            const cp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/q{d:0>6}.safetensors", .{ self.root, e.id, c }) catch {
+                n += fb;
+                continue;
+            };
+            defer self.allocator.free(cp);
+            n += self.linkedFileShare(cp, seen, fb);
+        }
+        return n;
+    }
+
+    fn billChunksOnce(self: *DiskTier, e: *IndexEntry, seen: *std.AutoHashMap(u64, void)) void {
+        var billed: u64 = @as(u64, e.tokens.len) * 4 + self.specBytesOnDisk(e, seen);
+        for (e.ssm_bytes) |b| billed += b;
+        billed += self.qsaBytesOnDisk(e, seen);
         for (e.chunk_bytes, 0..) |cb, i| {
             const cp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/c{d:0>6}.safetensors", .{ self.root, e.id, i }) catch {
                 billed += cb;
@@ -3040,7 +3781,8 @@ pub const DiskTier = struct {
         // v2 = pure-attention (no ssm field); v3 adds SSM checkpoints; v4
         // adds optional spec snapshots; v5 the qwen4_exp MTP head's QSA half; v6 inherited
         // chunks. All restore; a lower-version entry just carries none of the newer state.
-        if (version < 2 or version > 8) return null;
+        // v9: the MTP spec as position chunks (`spec.chunks`).
+        if (version < 2 or version > 9) return null;
         // v6: the leading `inherited_chunks` chunk files are hard links into a donor's.
         const inherited_rec: u64 = jsonU64(obj, "inherited_chunks") orelse 0;
         var kv_len = jsonU64(obj, "kv_len") orelse return null;
@@ -3194,6 +3936,9 @@ pub const DiskTier = struct {
         var qsa_history_bytes: u64 = 0;
         var qsa_history_rows: u32 = 0;
         var inherited_qsa = false;
+        var qsa_chunk_bytes: []u64 = &.{};
+        var qsa_chunk_inherited: u32 = 0;
+        var qsa_tail_bytes: u64 = 0;
         if (obj.get("qsa_history")) |qh_v| qh_blk: {
             if (qh_v != .object) break :qh_blk;
             const qo = qh_v.object;
@@ -3201,6 +3946,43 @@ pub const DiskTier = struct {
             const rec_rows = jsonInt(u32, qo, "rows") orelse break :qh_blk;
             const inh_v = qo.get("inherited");
             inherited_qsa = inh_v != null and inh_v.? == .bool and inh_v.?.bool;
+            if (qo.get("chunks")) |chunks_v| {
+                // v9: the tail and every chunk validated by size; any mismatch drops the history.
+                if (chunks_v != .array or chunks_v.array.items.len == 0) break :qh_blk;
+                const tail = jsonU64(qo, "tail") orelse break :qh_blk;
+                const tp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors", .{ self.root, id }) catch break :qh_blk;
+                defer self.allocator.free(tp);
+                const sizes = self.allocator.alloc(u64, chunks_v.array.items.len) catch break :qh_blk;
+                var ok = (fileSize(self.io, tp) orelse 0) == tail;
+                var sum: u64 = tail;
+                for (chunks_v.array.items, 0..) |cv, c| {
+                    if (!ok) break;
+                    if (cv != .integer or cv.integer <= 0) {
+                        ok = false;
+                        break;
+                    }
+                    sizes[c] = @intCast(cv.integer);
+                    sum += sizes[c];
+                    const cp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/q{d:0>6}.safetensors", .{ self.root, id, c }) catch {
+                        ok = false;
+                        break;
+                    };
+                    defer self.allocator.free(cp);
+                    if ((fileSize(self.io, cp) orelse 0) != sizes[c]) ok = false;
+                }
+                if (!ok or sum != rec_bytes) {
+                    log.info("  [disk-cache] e{d}: qsa history chunks invalid — dropping the history\n", .{id});
+                    self.allocator.free(sizes);
+                    break :qh_blk;
+                }
+                qsa_chunk_bytes = sizes;
+                qsa_chunk_inherited = @intCast(@min(jsonU64(qo, "chunk_inherited") orelse 0, sizes.len));
+                qsa_tail_bytes = tail;
+                qsa_history_bytes = rec_bytes;
+                qsa_history_rows = rec_rows;
+                total += qsaOwnedBytes(inherited_qsa, rec_bytes, sizes, qsa_chunk_inherited);
+                break :qh_blk;
+            }
             const qp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors", .{ self.root, id }) catch break :qh_blk;
             defer self.allocator.free(qp);
             const have = fileSize(self.io, qp) orelse break :qh_blk;
@@ -3219,10 +4001,58 @@ pub const DiskTier = struct {
         var spec_bytes: u64 = 0;
         var spec_dflash: ?SpecMeta = null;
         var spec_mtp: ?SpecMeta = null;
+        var spec_chunk_bytes: []u64 = &.{};
+        var spec_inherited: u32 = 0;
+        var spec_tail_bytes: u64 = 0;
         if (obj.get("spec")) |spec_v| parse_spec: {
             if (spec_v != .object) break :parse_spec;
             const so = spec_v.object;
             const rec_bytes = jsonU64(so, "bytes") orelse break :parse_spec;
+            if (so.get("chunks")) |chunks_v| {
+                // v9: every chunk and the tail validated by size; any mismatch drops the spec.
+                if (chunks_v != .array or chunks_v.array.items.len == 0) break :parse_spec;
+                const tail = jsonU64(so, "tail") orelse 0;
+                if (tail > 0) {
+                    const tp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/spec.safetensors", .{ self.root, id }) catch break :parse_spec;
+                    defer self.allocator.free(tp);
+                    if ((fileSize(self.io, tp) orelse 0) != tail) {
+                        log.info("  [disk-cache] e{d}: spec tail size mismatch — dropping the spec\n", .{id});
+                        break :parse_spec;
+                    }
+                }
+                const sizes = self.allocator.alloc(u64, chunks_v.array.items.len) catch break :parse_spec;
+                var ok = true;
+                for (chunks_v.array.items, 0..) |cv, c| {
+                    if (cv != .integer or cv.integer <= 0) {
+                        ok = false;
+                        break;
+                    }
+                    sizes[c] = @intCast(cv.integer);
+                    const cp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/p{d:0>6}.safetensors", .{ self.root, id, c }) catch {
+                        ok = false;
+                        break;
+                    };
+                    defer self.allocator.free(cp);
+                    if ((fileSize(self.io, cp) orelse 0) != sizes[c]) {
+                        ok = false;
+                        break;
+                    }
+                }
+                const m = parseSpecMeta(so, "mtp");
+                if (!ok or m == null) {
+                    log.info("  [disk-cache] e{d}: spec chunks invalid — dropping the spec\n", .{id});
+                    self.allocator.free(sizes);
+                    break :parse_spec;
+                }
+                spec_mtp = m;
+                spec_chunk_bytes = sizes;
+                spec_inherited = @intCast(@min(jsonU64(so, "inherited") orelse 0, sizes.len));
+                spec_tail_bytes = tail;
+                spec_bytes = tail;
+                for (sizes[spec_inherited..]) |b| spec_bytes += b;
+                total += spec_bytes;
+                break :parse_spec;
+            }
             const sp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/spec.safetensors", .{ self.root, id }) catch break :parse_spec;
             defer self.allocator.free(sp);
             const have = fileSize(self.io, sp) orelse break :parse_spec;
@@ -3252,9 +4082,15 @@ pub const DiskTier = struct {
                 .spec_bytes = spec_bytes,
                 .spec_dflash = spec_dflash,
                 .spec_mtp = spec_mtp,
+                .spec_chunk_bytes = spec_chunk_bytes,
+                .spec_inherited = spec_inherited,
+                .spec_tail_bytes = spec_tail_bytes,
                 .qsa_history_bytes = qsa_history_bytes,
                 .qsa_history_rows = qsa_history_rows,
                 .inherited_qsa = inherited_qsa,
+                .qsa_chunk_bytes = qsa_chunk_bytes,
+                .qsa_chunk_inherited = qsa_chunk_inherited,
+                .qsa_tail_bytes = qsa_tail_bytes,
                 .last_used = 0,
             },
             .mtime = stat.mtime.nanoseconds,
@@ -3436,7 +4272,7 @@ pub fn defaultBaseDir(allocator: std.mem.Allocator) ![]u8 {
 fn nonChunkBytes(e: *const IndexEntry) u64 {
     var n: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes;
     for (e.ssm_bytes) |b| n += b;
-    if (!e.inherited_qsa) n += e.qsa_history_bytes;
+    n += DiskTier.entryQsaOwned(e);
     return n;
 }
 
@@ -4328,7 +5164,16 @@ test "DiskTier: QSA history bytes are O(rows), not O(checkpoints x rows)" {
     const a256 = try stAuxPooledBytes(testing.allocator, io, s256);
     try testing.expectEqual(@as(u64, 0), a128.aux + a128.pooled);
     try testing.expectEqual(@as(u64, 0), a256.aux + a256.pooled);
-    const hq = try stAuxPooledBytes(testing.allocator, io, qsa_path);
+    // v9: the pooled bank lives in the q-chunks, the tail keeps the leftovers; still ONE copy.
+    var hq = try stAuxPooledBytes(testing.allocator, io, qsa_path);
+    for (0..tier.entries.items[0].qsa_chunk_bytes.len) |c| {
+        const qc = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/q{d:0>6}.safetensors", .{ tier.root, tier.entries.items[0].id, c });
+        defer testing.allocator.free(qc);
+        const part = try stAuxPooledBytes(testing.allocator, io, qc);
+        hq.aux += part.aux;
+        hq.pooled += part.pooled;
+    }
+    try testing.expect(tier.entries.items[0].qsa_chunk_bytes.len > 0);
     const one: u64 = 64 * 8 * 4;
     try testing.expectEqual(one, hq.aux + hq.pooled);
 
@@ -4988,7 +5833,18 @@ test "DiskTier chunk share: a prefix-diverging entry hard-links qsa.safetensors"
     try testing.expectEqual(@as(usize, 2), tier.entryCount());
     const heir = &tier.entries.items[1];
     try testing.expect(heir.inherited_qsa);
-    try testing.expectEqual(@as(u8, 8), DiskTier.metaVersionFor(heir.*));
+    // v9: the donor's history is chunked; the heir links the tail AND every chunk, bills none.
+    try testing.expectEqual(@as(u8, 9), DiskTier.metaVersionFor(heir.*));
+    try testing.expectEqual(@as(usize, 2), heir.qsa_chunk_bytes.len);
+    try testing.expectEqual(@as(u32, 2), heir.qsa_chunk_inherited);
+    try testing.expectEqual(@as(u64, 0), DiskTier.entryQsaOwned(heir));
+    for (0..2) |c| {
+        var qa: [1024]u8 = undefined;
+        var qb: [1024]u8 = undefined;
+        const da = statFile(io, try std.fmt.bufPrint(&qa, "{s}/fp-qsa-share/e{d}/q{d:0>6}.safetensors", .{ base, donor_id, c })).?;
+        const hb = statFile(io, try std.fmt.bufPrint(&qb, "{s}/fp-qsa-share/e{d}/q{d:0>6}.safetensors", .{ base, heir.id, c })).?;
+        try testing.expectEqual(da.inode, hb.inode);
+    }
 
     var pbuf: [1024]u8 = undefined;
     const dp = try std.fmt.bufPrint(&pbuf, "{s}/fp-qsa-share/e{d}/qsa.safetensors", .{ base, donor_id });
@@ -5988,7 +6844,9 @@ test "DiskTier: v8 persists the head's checkpoint leftovers; a sidecar without t
     var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-head-marks", 0, 128);
     defer tier2.deinit();
     const m = tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense).?;
-    try testing.expectEqual(@as(u8, 8), DiskTier.metaVersionFor(tier2.entries.items[m.idx]));
+    // v9: the MTP spec now persists as position chunks (the marks ride in the tail).
+    try testing.expectEqual(@as(u8, 9), DiskTier.metaVersionFor(tier2.entries.items[m.idx]));
+    try testing.expect(tier2.entries.items[m.idx].spec_chunk_bytes.len > 0);
     var loaded = tier2.loadSpecSnap(m.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse
         return error.TestExpectedSpecSnap;
     defer loaded.snap.deinit();
@@ -6025,7 +6883,8 @@ test "DiskTier: v8 persists the head's checkpoint leftovers; a sidecar without t
         s,
     );
     const mb = tier2.bestMatch(&tokens_b, false, kv_quant.KVQuantConfig.dense).?;
-    try testing.expectEqual(@as(u8, 5), DiskTier.metaVersionFor(tier2.entries.items[mb.idx]));
+    // v9 layout (chunked): the version no longer tells marks apart, the empty mark list does.
+    try testing.expectEqual(@as(u8, 9), DiskTier.metaVersionFor(tier2.entries.items[mb.idx]));
     var no_marks = tier2.loadSpecSnap(mb.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse
         return error.TestExpectedSpecSnap;
     defer no_marks.snap.deinit();
@@ -7844,3 +8703,318 @@ test "DiskTier: a fresh tier over the same root ranks by the HIGHEST restorable 
     try testing.expectEqual(@as(u32, N * 128), cold.usable);
 }
 
+
+fn specChunkStat(io: std.Io, base: []const u8, fp: []const u8, id: u64, chunk: u32) ?std.Io.File.Stat {
+    var buf: [1024]u8 = undefined;
+    const p = std.fmt.bufPrint(&buf, "{s}/{s}/e{d}/p{d:0>6}.safetensors", .{ base, fp, id, chunk }) catch return null;
+    return statFile(io, p);
+}
+
+/// MTP fixture: one layer of `rows` arange K/V (fillCache, seed 9.5) plus a head with a raw
+/// history of `rows` and a pooled bank of `rows / 4`, both arange so every row is checkable.
+const SpecFixture = struct {
+    mtp: KVCache,
+    aux_src: SSMCacheEntry,
+    head: transformer_mod.SSMCacheEntrySnapshot,
+
+    fn init(rows: u32, s: mlx.mlx_stream) !SpecFixture {
+        var f: SpecFixture = .{
+            .mtp = try KVCache.init(testing.allocator, 1),
+            .aux_src = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true },
+            .head = undefined,
+        };
+        try fillCache(&f.mtp, s, 1, rows, 8, 9.5, .float32);
+        f.aux_src.aux_state = makeArange(s, &[_]c_int{ 1, @intCast(rows), 8 }, 700.0);
+        f.aux_src.qsa_pooled = makeArange(s, &[_]c_int{ 1, @intCast(rows / 4), 8 }, 800.0);
+        f.aux_src.qsa_ratio = 4;
+        f.head = transformer_mod.ssmSnapshot(&f.aux_src);
+        return f;
+    }
+
+    fn commit(self: *SpecFixture) SpecCommit {
+        return .{ .entries = self.mtp.entries, .step = self.mtp.step, .config = self.mtp.config, .base_pos = 0, .head_aux = &self.head, .head_pos_base = 1 };
+    }
+
+    fn deinit(self: *SpecFixture) void {
+        transformer_mod.ssmSnapshotDeinit(&self.head);
+        _ = mlx.mlx_array_free(self.aux_src.conv_state);
+        _ = mlx.mlx_array_free(self.aux_src.ssm_state);
+        transformer_mod.ssmFreeQsaState(&self.aux_src);
+        self.mtp.deinit();
+    }
+};
+
+/// A loaded v9 spec holds exactly the fixture's rows: K = 9.5 + 8*pos + d, V = -K, pooled = 800 + flat.
+fn expectSpecRows(tier: *DiskTier, idx: usize, rows: u32, s: mlx.mlx_stream) !void {
+    var loaded = tier.loadSpecSnap(idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
+    defer loaded.snap.deinit();
+    var head = loaded.head_aux orelse return error.TestExpectedHeadSnap;
+    defer transformer_mod.ssmSnapshotDeinit(&head);
+    defer loaded.head_marks.deinit();
+    try testing.expectEqual(@as(usize, rows), loaded.snap.step);
+    const k = loaded.snap.entries[0].keys;
+    const v = loaded.snap.entries[0].values;
+    try testing.expectEqual(@as(c_int, @intCast(rows)), mlx.getShape(k)[2]);
+    const probes = [_]u32{ 0, 1, 127, 128, 129, 255, 256, rows / 2, rows - 2, rows - 1 };
+    for (probes) |p| {
+        for ([_]u32{ 0, 7 }) |d| {
+            const want: f32 = 9.5 + @as(f32, @floatFromInt(p * 8 + d));
+            try testing.expectEqual(want, ssmArrVal(k, p * 8 + d, s));
+            try testing.expectEqual(-want, ssmArrVal(v, p * 8 + d, s));
+        }
+    }
+    try testing.expectEqual(@as(c_int, @intCast(rows / 4)), mlx.getShape(head.qsa_pooled)[1]);
+    const last_pooled: u32 = (rows / 4) * 8 - 1;
+    try testing.expectEqual(@as(f32, 800.0 + @as(f32, @floatFromInt(last_pooled))), ssmArrVal(head.qsa_pooled, last_pooled, s));
+    try testing.expectEqual(@as(f32, 800.0 + 32 * 8), ssmArrVal(head.qsa_pooled, 32 * 8, s));
+    try testing.expectEqual(@as(c_int, @intCast(rows)), mlx.getShape(head.aux_state)[1]);
+}
+
+test "DiskTier: a v9 MTP spec round-trips exactly across chunks, and an extend rewrites only the tail chunk" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-spec9", 0, 128);
+    defer tier.deinit();
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
+    var fx = try SpecFixture.init(600, s);
+    defer fx.deinit();
+    var tokens: [900]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 11);
+
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null, null, fx.commit(), s);
+    const e0 = &tier.entries.items[0];
+    try testing.expectEqual(@as(usize, 5), e0.spec_chunk_bytes.len); // 4 whole + 88 rows
+    try testing.expectEqual(@as(u8, 9), DiskTier.metaVersionFor(e0.*));
+    try testing.expect(e0.spec_tail_bytes > 0);
+    const id = e0.id;
+    var before: [4]u64 = undefined;
+    for (&before, 0..) |*ino, c| ino.* = @intCast(specChunkStat(io, base, "fp-spec9", id, @intCast(c)).?.inode);
+
+    // A restart sees the same rows through meta.json.
+    {
+        var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-spec9", 0, 128);
+        defer tier2.deinit();
+        const m = tier2.bestMatch(tokens[0..600], false, kv_quant.KVQuantConfig.dense).?;
+        try testing.expectEqual(@as(usize, 5), tier2.entries.items[m.idx].spec_chunk_bytes.len);
+        try expectSpecRows(&tier2, m.idx, 600, s);
+    }
+
+    // The next turn extends the record: the four whole chunks stay (same inode), the rest is new.
+    var cache2 = try KVCache.init(testing.allocator, 2);
+    defer cache2.deinit();
+    try fillCache(&cache2, s, 2, 900, 8, 0.0, .float32);
+    var fx2 = try SpecFixture.init(900, s);
+    defer fx2.deinit();
+    _ = try tier.appendCommitWithSpec(cache2.entries, cache2.step, cache2.config, &tokens, false, null, null, fx2.commit(), s);
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    const e1 = &tier.entries.items[0];
+    try testing.expectEqual(id, e1.id);
+    try testing.expectEqual(@as(usize, 8), e1.spec_chunk_bytes.len);
+    for (before, 0..) |ino, c| {
+        try testing.expectEqual(ino, @as(u64, @intCast(specChunkStat(io, base, "fp-spec9", id, @intCast(c)).?.inode)));
+    }
+    try expectSpecRows(&tier, 0, 900, s);
+    // Billing: owned bytes = every chunk + the tail (nothing inherited).
+    var own: u64 = e1.spec_tail_bytes;
+    for (e1.spec_chunk_bytes) |b| own += b;
+    try testing.expectEqual(own, e1.spec_bytes);
+    try testing.expectEqual(own, tier.specBytesOnDisk(e1, null));
+}
+
+test "DiskTier chunk share: a prefix-diverging entry hard-links its whole spec chunks below the shared prefix" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    chunk_share_override = true;
+    defer chunk_share_override = null;
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-spec-share", 0, 128);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
+
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
+    var fx = try SpecFixture.init(600, s);
+    defer fx.deinit();
+    // 520 shared tokens: rows below 520 - 2 = 518 are shareable, i.e. 4 whole chunks of 128.
+    const toks = chunkShareTokens(520);
+
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.a, false, null, null, fx.commit(), s);
+    const donor_id = tier.entries.items[0].id;
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.b, false, null, null, fx.commit(), s);
+    try testing.expectEqual(@as(usize, 2), tier.entryCount());
+    const heir = &tier.entries.items[1];
+    try testing.expectEqual(@as(u32, 4), heir.spec_inherited);
+    try testing.expectEqual(@as(usize, 5), heir.spec_chunk_bytes.len);
+    var c: u32 = 0;
+    while (c < 5) : (c += 1) {
+        const d = specChunkStat(io, base, "fp-spec-share", donor_id, c).?;
+        const h = specChunkStat(io, base, "fp-spec-share", heir.id, c).?;
+        try testing.expectEqual(c < 4, d.inode == h.inode);
+    }
+    // The heir owns (and bills) only its tail and its fifth chunk.
+    try testing.expectEqual(heir.spec_tail_bytes + heir.spec_chunk_bytes[4], heir.spec_bytes);
+    try expectSpecRows(&tier, 1, 600, s);
+
+    // Removing the donor frees only what nobody else links; the heir's spec survives it.
+    const donor = &tier.entries.items[0];
+    try testing.expectEqual(donor.spec_tail_bytes + donor.spec_chunk_bytes[4], tier.specBytesOnDisk(donor, null));
+    tier.removeAt(0);
+    const hi = tier.bestMatch(&toks.b, false, kv_quant.KVQuantConfig.dense).?;
+    try expectSpecRows(&tier, hi.idx, 600, s);
+
+    // A restart re-reads the inherited count and the links.
+    var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-spec-share", 0, 128);
+    defer tier2.deinit();
+    const m = tier2.bestMatch(&toks.b, false, kv_quant.KVQuantConfig.dense).?;
+    try testing.expectEqual(@as(u32, 4), tier2.entries.items[m.idx].spec_inherited);
+    try expectSpecRows(&tier2, m.idx, 600, s);
+}
+
+test "DiskTier: an extended v9 QSA history keeps its whole chunks and rewrites only the rest" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-qsa9", 0, 128);
+    defer tier.deinit();
+    var tokens: [700]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 5);
+
+    // Turn 1: history of 512 rows = 128 pooled rows = 4 whole chunks of 32.
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try fillCache(&cache, s, 3, 600, 8, 0.0, .float32);
+    var src = buildHybridEntries(s, 200.0, 600.0);
+    defer freeHybridEntries(&src);
+    src[2].aux_state = makeArange(s, &[_]c_int{ 1, 512, 8 }, 700.0);
+    src[2].qsa_pooled = makeArange(s, &[_]c_int{ 1, 128, 8 }, 800.0);
+    src[2].qsa_ratio = 4;
+    var cps = [_]transformer_mod.SSMCheckpoint{
+        try transformer_mod.captureSsmCheckpoint(testing.allocator, &src, 512, s),
+    };
+    defer for (&cps) |*cp| cp.deinit(testing.allocator);
+    try transformer_mod.attachQsaHistoryToLatest(&cps, &src, s);
+    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, tokens[0..600], false, &cps, s);
+    const id = tier.entries.items[0].id;
+    try testing.expectEqual(@as(usize, 4), tier.entries.items[0].qsa_chunk_bytes.len);
+    var ino: [4]u64 = undefined;
+    for (&ino, 0..) |*x, c| {
+        var qb: [1024]u8 = undefined;
+        x.* = @intCast(statFile(io, try std.fmt.bufPrint(&qb, "{s}/fp-qsa9/e{d}/q{d:0>6}.safetensors", .{ base, id, c })).?.inode);
+    }
+
+    // Turn 2 extends the record; the history grows to 640 rows (160 pooled = 5 chunks).
+    var cache2 = try KVCache.init(testing.allocator, 3);
+    defer cache2.deinit();
+    try fillCache(&cache2, s, 3, 700, 8, 0.0, .float32);
+    var src2 = buildHybridEntries(s, 200.0, 600.0);
+    defer freeHybridEntries(&src2);
+    src2[2].aux_state = makeArange(s, &[_]c_int{ 1, 640, 8 }, 700.0);
+    src2[2].qsa_pooled = makeArange(s, &[_]c_int{ 1, 160, 8 }, 800.0);
+    src2[2].qsa_ratio = 4;
+    var cps2 = [_]transformer_mod.SSMCheckpoint{
+        try transformer_mod.captureSsmCheckpoint(testing.allocator, &src2, 640, s),
+    };
+    defer for (&cps2) |*cp| cp.deinit(testing.allocator);
+    try transformer_mod.attachQsaHistoryToLatest(&cps2, &src2, s);
+    _ = try tier.appendCommit(cache2.entries, cache2.step, cache2.config, &tokens, false, &cps2, s);
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    const e = &tier.entries.items[0];
+    try testing.expectEqual(@as(u32, 640), e.qsa_history_rows);
+    try testing.expectEqual(@as(usize, 5), e.qsa_chunk_bytes.len);
+    for (ino, 0..) |x, c| {
+        var qb: [1024]u8 = undefined;
+        try testing.expectEqual(x, @as(u64, @intCast(statFile(io, try std.fmt.bufPrint(&qb, "{s}/fp-qsa9/e{d}/q{d:0>6}.safetensors", .{ base, id, c })).?.inode)));
+    }
+    // The manifest totals what is on disk, and a restart restores the 640-row bank exactly.
+    var sum: u64 = e.qsa_tail_bytes;
+    for (e.qsa_chunk_bytes) |b| sum += b;
+    try testing.expectEqual(sum, e.qsa_history_bytes);
+    try testing.expectEqual(sum, tier.qsaBytesOnDisk(e, null));
+
+    var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-qsa9", 0, 128);
+    defer tier2.deinit();
+    var cache3 = try KVCache.init(testing.allocator, 3);
+    defer cache3.deinit();
+    var dst: [3]SSMCacheEntry = .{
+        .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+        .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+        .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+    };
+    defer freeHybridEntries(&dst);
+    const m = tier2.bestMatch(&tokens, false, kv_quant.KVQuantConfig.dense).?;
+    try testing.expectEqual(@as(usize, 5), tier2.entries.items[m.idx].qsa_chunk_bytes.len);
+    try testing.expectEqual(@as(u32, 640), try tier2.restoreIntoHybrid(&cache3, &dst, m.idx, 640, s));
+    try testing.expectEqual(@as(c_int, 640), dst[2].qsa_hist_rows);
+    try testing.expectEqual(@as(c_int, 160), mlx.getShape(dst[2].qsa_pooled)[1]);
+    for ([_]usize{ 0, 255, 256, 1023, 1024, 1279 }) |flat| {
+        try testing.expectEqual(@as(f32, 800.0 + @as(f32, @floatFromInt(flat))), ssmArrVal(dst[2].qsa_pooled, flat, s));
+    }
+}
+
+test "DiskTier: a payload-less commit keeps the v9 spec, and the next full commit rewrites only its last chunk" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-spec-keep", 0, 128);
+    defer tier.deinit();
+    var tokens: [900]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 3);
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
+    var fx = try SpecFixture.init(600, s);
+    defer fx.deinit();
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, tokens[0..600], false, null, null, fx.commit(), s);
+    const id = tier.entries.items[0].id;
+    const ino0: u64 = @intCast(specChunkStat(io, base, "fp-spec-keep", id, 0).?.inode);
+
+    // Mid-prefill write-through of the next turn: longer record, no spec payload.
+    var cache2 = try KVCache.init(testing.allocator, 2);
+    defer cache2.deinit();
+    try fillCache(&cache2, s, 2, 768, 8, 0.0, .float32);
+    _ = try tier.appendCommitWithSpec(cache2.entries, cache2.step, cache2.config, tokens[0..768], false, null, null, null, s);
+    const e = &tier.entries.items[0];
+    try testing.expectEqual(@as(usize, 5), e.spec_chunk_bytes.len);
+    try testing.expectEqual(@as(u32, 600), e.spec_mtp.?.step);
+    try expectSpecRows(&tier, 0, 600, s);
+
+    // End of turn: the full snapshot; the four whole chunks stay, the rest is new.
+    var cache3 = try KVCache.init(testing.allocator, 2);
+    defer cache3.deinit();
+    try fillCache(&cache3, s, 2, 900, 8, 0.0, .float32);
+    var fx3 = try SpecFixture.init(900, s);
+    defer fx3.deinit();
+    _ = try tier.appendCommitWithSpec(cache3.entries, cache3.step, cache3.config, &tokens, false, null, null, fx3.commit(), s);
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    try testing.expectEqual(@as(usize, 8), tier.entries.items[0].spec_chunk_bytes.len);
+    try testing.expectEqual(ino0, @as(u64, @intCast(specChunkStat(io, base, "fp-spec-keep", id, 0).?.inode)));
+    try expectSpecRows(&tier, 0, 900, s);
+
+    // Same record, longer spec (the superseded path): brought up to length too.
+    var fx4 = try SpecFixture.init(899, s);
+    defer fx4.deinit();
+    tier.entries.items[0].spec_mtp.?.step = 640; // a trailing spec, as a payload-less commit leaves it
+    _ = try tier.appendCommitWithSpec(cache3.entries, cache3.step, cache3.config, &tokens, false, null, null, fx4.commit(), s);
+    try testing.expectEqual(@as(u32, 899), tier.entries.items[0].spec_mtp.?.step);
+}
