@@ -11,13 +11,12 @@ PORT = 11237
 BIN, HOME = sys.argv[1], sys.argv[2]
 
 
-def start():
+def start(cache_args=("--prefix-cache-mem", "48GB", "--prefix-cache-entries", "64", "--prefix-cache-disk", "64GB")):
     os.makedirs(os.path.join(HOME, ".mlx-serve/logs"), exist_ok=True)
     env = dict(os.environ, HOME=HOME, MLX_SERVE_WIRED="fit", MLX_SERVE_INTERLEAVE="50:64")
     p = subprocess.Popen([BIN, "--model", PACK, "--serve", "--host", "127.0.0.1", "--port", str(PORT), "--max-concurrent", "6",
                           "--max-active", "6", "--mtp-solo", "--mtp-depth", "2", "--ctx-size", "131072", "--os-reserve-gib", "32",
-                          "--prefix-cache-mem", "48GB", "--prefix-cache-entries", "64", "--prefix-cache-disk", "64GB",
-                          "--metrics", "--timeout", "1800"], env=env, stdout=open(os.path.join(HOME, "server.out"), "a"),
+                          *cache_args, "--metrics", "--timeout", "1800"], env=env, stdout=open(os.path.join(HOME, "server.out"), "a"),
                          stderr=subprocess.STDOUT)
     for _ in range(240):
         try:
@@ -78,4 +77,16 @@ def cmp(xs, ys, label):
 
 cmp(passes[0]["tops"], passes[0]["warm"], "pass 1 cold/first-round vs pass 1 RAM checkpoint (path noise)")
 cmp(passes[0]["warm"], passes[1]["tops"], "pass 1 RAM checkpoint vs pass 2 SSD restore (restore fidelity)")
+if "--cold-baseline" in sys.argv:
+    # Every suffix prefilled from token 0 with the prefix cache off: the reference both restore
+    # paths are judged against (a restore continues from a checkpoint, so its prefill is split
+    # differently from a cold one and bf16 rounding differs at the ulp level).
+    p = start(("--prefix-cache-entries", "0", "--prefix-cache-disk", "off"))
+    try:
+        cold = [comp(prefix + sfx)[1] for sfx in suffixes]
+    finally:
+        p.send_signal(signal.SIGTERM); p.wait(60)
+    cmp(cold, passes[0]["warm"], "fully cold vs RAM restore @39011")
+    cmp(cold, passes[1]["tops"], "fully cold vs SSD restore @39020")
+json.dump(passes, open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "results", "restore_check_last.json"), "w"))
 print("needle both correct:", all("VIOLET-KESTREL-42" in x["needle"] for x in passes))

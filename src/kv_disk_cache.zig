@@ -1731,6 +1731,25 @@ pub const DiskTier = struct {
         return .{ .id = e.id, .same_dir = same_dir, .meta = m, .chunk_bytes = e.spec_chunk_bytes, .inherited = e.spec_inherited, .safe_rows = safe };
     }
 
+    /// The resident entry (not `id`) whose v9 spec chunks a commit for `tokens` may hard-link:
+    /// the most whole chunks that are both on its record and below the shared prefix. Gated like
+    /// `chunkShareDonor` (SSD-first, `MLX_SERVE_SSD_CHUNK_SHARE`).
+    fn specShareDonor(self: *DiskTier, id: u64, tokens: []const u32, kv_limit: u64) ?SpecReuse {
+        if (!self.ssd_first or !chunkShareEnabled()) return null;
+        var best: ?SpecReuse = null;
+        var best_n: u64 = 0;
+        for (self.entries.items) |*e| {
+            if (e.id == id or e.poisoned) continue;
+            const r = specReuseOf(e, false, tokens, kv_limit) orelse continue;
+            const n = @min(@min(r.safe_rows, @as(u64, r.meta.step)) / self.chunk_tokens, @as(u64, r.chunk_bytes.len));
+            if (n > best_n) {
+                best = r;
+                best_n = n;
+            }
+        }
+        return best;
+    }
+
     fn specChunkPath(self: *DiskTier, dir: []const u8, c: u32) ![]u8 {
         return std.fmt.allocPrint(self.allocator, "{s}/p{d:0>6}.safetensors", .{ dir, c });
     }
@@ -1868,12 +1887,20 @@ pub const DiskTier = struct {
         }
         if (dflash == null) {
             if (mtp) |m| {
-                const reuse: ?SpecReuse = if (own) |e|
-                    specReuseOf(e, true, tokens, kv_limit)
-                else if (donor) |d|
-                    specReuseOf(d, false, tokens, kv_limit)
-                else
-                    null;
+                // The entry's own chunks first, then its chunk-share donor's, then any resident
+                // entry's: a new entry's first commit (end of prefill) carries no spec, so the
+                // end-of-turn commit EXTENDS an entry without one and has no donor of its own —
+                // without the search it rewrote the whole spec on every such turn (production
+                // 2026-12-05: 116 of 747 commits, 24 of 26 GiB of spec writes).
+                const reuse: ?SpecReuse = blk: {
+                    if (own) |e| {
+                        if (specReuseOf(e, true, tokens, kv_limit)) |r| break :blk r;
+                    }
+                    if (donor) |d| {
+                        if (specReuseOf(d, false, tokens, kv_limit)) |r| break :blk r;
+                    }
+                    break :blk self.specShareDonor(id, tokens, kv_limit);
+                };
                 if (self.writeSpecChunked(dir, id, m, reuse, old_own, s)) |res| {
                     return res;
                 } else |err| switch (err) {
@@ -9017,4 +9044,69 @@ test "DiskTier: a payload-less commit keeps the v9 spec, and the next full commi
     tier.entries.items[0].spec_mtp.?.step = 640; // a trailing spec, as a payload-less commit leaves it
     _ = try tier.appendCommitWithSpec(cache3.entries, cache3.step, cache3.config, &tokens, false, null, null, fx4.commit(), s);
     try testing.expectEqual(@as(u32, 899), tier.entries.items[0].spec_mtp.?.step);
+}
+
+test "DiskTier chunk share: an entry whose first commit had no spec links a resident entry's spec chunks on its next commit" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    chunk_share_override = true;
+    defer chunk_share_override = null;
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-spec-late", 0, 128);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
+
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 600, 8, 0.0, .float32);
+    var fx = try SpecFixture.init(600, s);
+    defer fx.deinit();
+    const toks = chunkShareTokens(520);
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.a, false, null, null, fx.commit(), s);
+    const donor_id = tier.entries.items[0].id;
+
+    // The heir's first commit is the end of its prefill: trunk chunks shared, no spec payload.
+    var cache2 = try KVCache.init(testing.allocator, 2);
+    defer cache2.deinit();
+    try fillCache(&cache2, s, 2, 560, 8, 0.0, .float32);
+    _ = try tier.appendCommitWithSpec(cache2.entries, cache2.step, cache2.config, toks.b[0..560], false, null, null, null, s);
+    try testing.expectEqual(@as(usize, 2), tier.entryCount());
+    try testing.expectEqual(@as(usize, 0), tier.entries.items[1].spec_chunk_bytes.len);
+
+    // End of turn: it extends the heir, whose own spec is empty — the donor's whole chunks
+    // below the shared prefix (520 - 2 rows -> 4 chunks) are linked, not rewritten.
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &toks.b, false, null, null, fx.commit(), s);
+    try testing.expectEqual(@as(usize, 2), tier.entryCount());
+    const heir = &tier.entries.items[1];
+    try testing.expectEqual(@as(u32, 4), heir.spec_inherited);
+    try testing.expectEqual(@as(usize, 5), heir.spec_chunk_bytes.len);
+    var c: u32 = 0;
+    while (c < 5) : (c += 1) {
+        const d = specChunkStat(io, base, "fp-spec-late", donor_id, c).?;
+        const h = specChunkStat(io, base, "fp-spec-late", heir.id, c).?;
+        try testing.expectEqual(c < 4, d.inode == h.inode);
+    }
+    try testing.expectEqual(heir.spec_tail_bytes + heir.spec_chunk_bytes[4], heir.spec_bytes);
+    try expectSpecRows(&tier, 1, 600, s);
+
+    // Its next turn keeps its own chunks in place (the linked ones included).
+    const ino0: u64 = @intCast(specChunkStat(io, base, "fp-spec-late", heir.id, 0).?.inode);
+    tier.removeAt(0);
+    var tb: [700]u32 = undefined;
+    @memcpy(tb[0..600], &toks.b);
+    for (tb[600..], 600..) |*t, i| t.* = @intCast(20000 + i);
+    var cache3 = try KVCache.init(testing.allocator, 2);
+    defer cache3.deinit();
+    try fillCache(&cache3, s, 2, 700, 8, 0.0, .float32);
+    var fx3 = try SpecFixture.init(700, s);
+    defer fx3.deinit();
+    _ = try tier.appendCommitWithSpec(cache3.entries, cache3.step, cache3.config, &tb, false, null, null, fx3.commit(), s);
+    const h3 = tier.bestMatch(&tb, false, kv_quant.KVQuantConfig.dense).?;
+    try testing.expectEqual(ino0, @as(u64, @intCast(specChunkStat(io, base, "fp-spec-late", tier.entries.items[h3.idx].id, 0).?.inode)));
+    try expectSpecRows(&tier, h3.idx, 700, s);
 }

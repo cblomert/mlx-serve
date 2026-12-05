@@ -197,7 +197,13 @@ fn putKvTail(map: mlx.mlx_map_string_to_array, key: [:0]const u8, arr: mlx.mlx_a
     }
     const t = sh[2];
     if (t <= 0) return;
-    const n: c_int = @min(64, t);
+    // MLX_SERVE_DUMP_RESTORE_KV_ROWS: rows of each K/V tail to dump (default 64, 0 = all).
+    const want: c_int = blk: {
+        const v = std.c.getenv("MLX_SERVE_DUMP_RESTORE_KV_ROWS") orelse break :blk 64;
+        const n = std.fmt.parseInt(c_int, std.mem.span(v), 10) catch break :blk 64;
+        break :blk if (n <= 0) t else n;
+    };
+    const n: c_int = @min(want, t);
     var tail = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(tail);
     const start = [_]c_int{ 0, 0, t - n, 0 };

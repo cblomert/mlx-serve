@@ -1204,6 +1204,15 @@ pub const HotPrefixCache = struct {
                 const ms = sw.read() / std.time.ns_per_ms;
                 log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (ssm@{d})\n", .{ restored, prompt_ids.len, ms, disk_cp });
                 const disk_mtp = diskRestoreSpec(d, hm.idx, mtp_target, restored, s, .mtp);
+                _ = restore_dump.dumpRestoreIfEnabled(target_cache, ssm_entries, s, .{
+                    .kind = "disk",
+                    .pos = restored,
+                    .cp = disk_cp,
+                    .source = "ssd",
+                    .entry_idx = hm.idx + 1,
+                    .entry_count = d.entryCount(),
+                    .mtp_base = disk_mtp,
+                });
                 return .{
                     .matched = restored,
                     .full_match = false,
